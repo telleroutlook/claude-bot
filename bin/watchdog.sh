@@ -7,7 +7,7 @@ set -euo pipefail
 SERVICES=("claude-scheduler" "claude-worker@1")
 DB_PATH="${DB_PATH:-/srv/claude-bot/db.sqlite3}"
 GH_TOKEN="${GH_TOKEN:-}"
-ALERT_REPO="${ALERT_REPO:-WasmAgent/open-agent-audit}"
+ALERT_REPO="${ALERT_REPO:-telleroutlook/claude-bot}"
 MAX_RESTART_ATTEMPTS=3
 WATCHDOG_STATE_DIR="/srv/claude-bot/watchdog"
 mkdir -p "$WATCHDOG_STATE_DIR"
@@ -47,7 +47,7 @@ systemctl restart $service
 resolve_github_alert() {
     local service="$1"
     local state_file="$WATCHDOG_STATE_DIR/${service//\//_}.alerted"
-    [ -f "$state_file" ] && rm -f "$state_file"
+    [ -f "$state_file" ] && rm -f "$state_file" || true
 }
 
 check_db_health() {

@@ -64,7 +64,7 @@ repositories:
     base_branch: main
     enqueue_label: claude
     automerge_default: false
-    enabled: true
+    enabled: false
 
   - id: claude-bot-sandbox
     repo: telleroutlook/claude-bot-sandbox
@@ -116,10 +116,16 @@ repositories:
   - id: claude-bot
     repo: telleroutlook/claude-bot
     project_name: claude-bot
-    mode: discuss_only
+    mode: full
     base_branch: main
     bare_repo_path: /srv/claude-bot/repos/claude-bot.git
     worktree_root: /srv/claude-bot/worktrees/claude-bot
+    test_cmds: []
     enqueue_label: claude
+    docs_label: claude-docs
+    hard_label: claude-hard
+    ultracode_label: claude-ultracode
+    deep_review_label: claude-deep-review
+    no_automerge_label: claude-no-automerge
     automerge_default: false
     enabled: true
