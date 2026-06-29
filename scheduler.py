@@ -1250,6 +1250,52 @@ def recover_expired_leases(conn: sqlite3.Connection):
         conn.commit()
 
 
+def recover_rate_limit_paused_jobs(conn: sqlite3.Connection):
+    """
+    Housekeeping pass: transition rate_limit_paused jobs whose next_retry_at
+    has expired back to 'pending' so the worker can pick them up.
+
+    This runs every scheduler cycle and logs every transition.
+    """
+    rows = conn.execute("""
+        SELECT id, repo, issue_number, next_retry_at
+        FROM jobs
+        WHERE state='rate_limit_paused'
+          AND next_retry_at IS NOT NULL
+          AND next_retry_at <= datetime('now')
+    """).fetchall()
+
+    if not rows:
+        return
+
+    # Fetch current provider_account_state for logging context
+    provider_row = conn.execute("""
+        SELECT status, effective_concurrency, paused_until
+        FROM provider_account_state WHERE provider='zai-glm'
+    """).fetchone()
+    provider_state = dict(provider_row) if provider_row else {"status": "unknown"}
+
+    for row in rows:
+        old_next_retry = row["next_retry_at"]
+        log.info(
+            "rate_limit recovered: job %d (%s#%d) rate_limit_paused → pending "
+            "(rate limit pause expired at %s, provider_account_state=%s)",
+            row["id"], row["repo"], row["issue_number"],
+            old_next_retry, provider_state,
+        )
+        conn.execute("""
+            UPDATE jobs
+            SET state='pending', stage='rate_limit_recovered',
+                next_retry_at=NULL,
+                lease_owner=NULL, lease_expires_at=NULL,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+        """, (row["id"],))
+
+    conn.commit()
+    log.info("Recovered %d rate_limit_paused job(s) to pending", len(rows))
+
+
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
@@ -1332,6 +1378,7 @@ def scheduler_loop():
     while True:
         try:
             recover_expired_leases(conn)
+            recover_rate_limit_paused_jobs(conn)
 
             repos = load_repos_yml()
             new_member_jobs: list[dict] = []
