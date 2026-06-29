@@ -208,6 +208,35 @@ def load_repos_yml() -> dict:
         return yaml.safe_load(f)
 
 
+_executable_repos_cache: list[str] = []
+_executable_repos_mtime: float = 0.0
+
+
+def _get_executable_repos() -> list[str]:
+    """Return list of repo names that are full-mode with bare_repo_path configured.
+    Cached with 60s TTL, invalidated when repos.yml changes.
+    This is the single source of truth for what claim_job will consider."""
+    global _executable_repos_cache, _executable_repos_mtime
+    try:
+        mtime = os.path.getmtime(REPOS_CONFIG_PATH)
+        if mtime == _executable_repos_mtime and _executable_repos_cache:
+            return _executable_repos_cache
+        cfg = load_repos_yml()
+        repos = [
+            r["repo"] for r in cfg.get("repositories", [])
+            if r.get("enabled", True)
+            and r.get("mode", "full") == "full"
+            and r.get("bare_repo_path")
+        ]
+        _executable_repos_cache = repos
+        _executable_repos_mtime = mtime
+        log.debug("Executable repos: %s", repos)
+        return repos
+    except Exception as e:
+        log.warning("Could not load executable repos: %s — using cache", e)
+        return _executable_repos_cache or []
+
+
 def repo_config_for_job(job_repo: str) -> dict:
     cfg = load_repos_yml()
     for repo_cfg in cfg.get("repositories", []):
@@ -956,14 +985,22 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
             _prov._rate_limit_recovery_time = 0.0
 
     with conn:
-        row = conn.execute("""
+        # Load executable repos once — exclude discuss_only and repos without bare_repo_path
+        executable_repos = _get_executable_repos()
+
+        if not executable_repos:
+            return None
+
+        placeholders = ",".join("?" * len(executable_repos))
+        row = conn.execute(f"""
             SELECT * FROM jobs
             WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+              AND repo IN ({placeholders})
               AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
               AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
             ORDER BY priority ASC, created_at ASC
             LIMIT 1
-        """).fetchone()
+        """, executable_repos).fetchone()
 
         if not row:
             return None
@@ -1024,9 +1061,12 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
         # Repo circuit breaker gate
         if repo_circuit_open(conn, row["repo"]):
             log.info("Skipping job %d — repo %s circuit breaker is open", row["id"], row["repo"])
-            row2 = conn.execute("""
+            _exec_repos = _get_executable_repos()
+            _ph = ",".join("?" * len(_exec_repos)) if _exec_repos else "''"
+            row2 = conn.execute(f"""
                 SELECT j.* FROM jobs j
                 WHERE j.state IN ('pending','fixing','remote_ci_failed','review_failed')
+                  AND j.repo IN ({_ph})
                   AND (j.next_retry_at IS NULL OR j.next_retry_at <= datetime('now'))
                   AND (j.lease_expires_at IS NULL OR j.lease_expires_at < datetime('now'))
                   AND j.repo != ?
@@ -1034,7 +1074,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                                   JOIN jobs dep ON dep.id=d.value
                                   WHERE dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked'))
                 ORDER BY j.priority ASC, j.created_at ASC LIMIT 1
-            """, (row["repo"],)).fetchone()
+            """, (*_exec_repos, row["repo"])).fetchone()
             if not row2:
                 return None
             row = row2
@@ -1048,10 +1088,12 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                 if dep:
                     blocking_states.append(f"#{dep['issue_number']}({dep['state']})")
             log.info("Job %d skipped — waiting for deps: %s", row["id"], ", ".join(blocking_states))
-            # Try the next job instead (this one will be revisited next cycle)
-            row2 = conn.execute("""
+            _exec_repos2 = _get_executable_repos()
+            _ph2 = ",".join("?" * len(_exec_repos2)) if _exec_repos2 else "''"
+            row2 = conn.execute(f"""
                 SELECT j.* FROM jobs j
                 WHERE j.state IN ('pending','fixing','remote_ci_failed','review_failed')
+                  AND j.repo IN ({_ph2})
                   AND (j.next_retry_at IS NULL OR j.next_retry_at <= datetime('now'))
                   AND (j.lease_expires_at IS NULL OR j.lease_expires_at < datetime('now'))
                   AND j.id != ?
@@ -1063,7 +1105,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                   )
                 ORDER BY j.priority ASC, j.created_at ASC
                 LIMIT 1
-            """, (row["id"],)).fetchone()
+            """, (*_exec_repos2, row["id"])).fetchone()
             if not row2:
                 return None
             row = row2
