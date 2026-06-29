@@ -25,6 +25,8 @@ from pathlib import Path
 
 import yaml
 
+from db import assert_preflight_ok as _assert_preflight_ok
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [patrol] %(levelname)s %(message)s",
@@ -723,6 +725,7 @@ def patrol_fn_name(suggestion: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def main():
+    _assert_preflight_ok("patrol")   # refuse to start on a broken env (issue #12)
     conn = open_db()
 
     if not is_idle(conn):
