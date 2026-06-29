@@ -290,6 +290,68 @@ def _effect_already_present(conn: sqlite3.Connection, sql: str) -> bool:
     return all(_column_exists(conn, tbl, col) for tbl, col in pairs)
 
 
+# Transaction-control keywords that may appear inside a migration file. They are
+# stripped before execution because run_migrations manages the wrapping
+# transaction itself (see _split_sql_statements / run_migrations).
+_TX_CONTROL_KEYWORDS = frozenset(
+    {"BEGIN", "COMMIT", "ROLLBACK", "END", "START", "SAVEPOINT", "RELEASE"}
+)
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split a migration script into individual SQL statements.
+
+    Strips ``--`` line comments, ``/* */`` block comments, and bare
+    transaction-control statements (BEGIN/COMMIT/ROLLBACK/...). Statements are
+    split on ``;`` while respecting single-quoted string literals, so a
+    semicolon inside a string value never triggers a split.
+
+    Transaction control is stripped because run_migrations wraps every pending
+    migration in a single managed transaction: the migration's DDL and its
+    schema_migrations row commit atomically, and a failure can be rolled back
+    for real. Using Connection.executescript() instead would issue an implicit
+    COMMIT before running the script — defeating rollback and letting a
+    half-applied migration escape the surrounding transaction.
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    in_str = False
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if not in_str and ch == "-" and nxt == "-":
+            end = sql.find("\n", i)
+            i = n if end == -1 else end + 1
+            continue
+        if not in_str and ch == "/" and nxt == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == "'":
+            in_str = not in_str
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";" and not in_str:
+            stmt = "".join(buf).strip()
+            if stmt:
+                first = stmt.split(None, 1)[0].upper()
+                if first not in _TX_CONTROL_KEYWORDS:
+                    statements.append(stmt)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    stmt = "".join(buf).strip()
+    if stmt:
+        first = stmt.split(None, 1)[0].upper()
+        if first not in _TX_CONTROL_KEYWORDS:
+            statements.append(stmt)
+    return statements
+
+
 def run_migrations(conn, migrations_dir=None) -> None:
     """Apply SQL migration files in order, recording SHA256 checksums.
 
