@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""
+Database helpers — schema, migrations, open_db(), write_status().
+Used by both scheduler.py and worker.py.
+"""
+
+import json
+import logging
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+log = logging.getLogger("db")
+
+STATUS_FILE = os.environ.get("STATUS_FILE", "/srv/claude-bot/status.json")
+DB_PATH = os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3")
+
+# ---------------------------------------------------------------------------
+# Schema
+# ---------------------------------------------------------------------------
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+  repo TEXT NOT NULL,
+  issue_number INTEGER,
+  pr_number INTEGER,
+  title TEXT NOT NULL,
+  body TEXT DEFAULT '',
+  labels_json TEXT DEFAULT '[]',
+
+  author_login TEXT DEFAULT '',
+  author_is_member INTEGER DEFAULT 1,
+  discussion_state TEXT DEFAULT NULL,
+  bot_comment_id TEXT DEFAULT NULL,
+  discussion_last_checked_at TEXT DEFAULT NULL,
+  discussion_comment_count INTEGER DEFAULT 0,
+
+  base_branch TEXT NOT NULL DEFAULT 'main',
+  branch TEXT,
+  worktree_path TEXT,
+
+  state TEXT NOT NULL DEFAULT 'pending',
+  stage TEXT NOT NULL DEFAULT 'queued',
+  priority INTEGER NOT NULL DEFAULT 100,
+  priority_reason TEXT DEFAULT '',
+
+  model_tier TEXT NOT NULL DEFAULT 'normal',
+  review_tier TEXT NOT NULL DEFAULT 'light',
+  automerge INTEGER NOT NULL DEFAULT 1,
+
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  ci_retry_count INTEGER NOT NULL DEFAULT 0,
+  review_retry_count INTEGER NOT NULL DEFAULT 0,
+  max_retries INTEGER NOT NULL DEFAULT 5,
+  max_ci_retries INTEGER NOT NULL DEFAULT 3,
+  max_review_retries INTEGER NOT NULL DEFAULT 2,
+
+  provider TEXT NOT NULL DEFAULT 'zai-glm',
+  model_alias TEXT DEFAULT 'sonnet',
+  effective_model TEXT DEFAULT 'glm-4.7',
+  provider_status TEXT NOT NULL DEFAULT 'ok',
+  next_retry_at TEXT,
+  last_provider_error_code TEXT,
+  last_provider_error_message TEXT,
+  provider_retry_count INTEGER NOT NULL DEFAULT 0,
+  rate_limit_count INTEGER NOT NULL DEFAULT 0,
+
+  lease_owner TEXT,
+  lease_expires_at TEXT,
+  claimed_at TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+
+  pr_head_sha TEXT,
+  reviewed_head_sha TEXT,
+  last_wip_commit TEXT,
+  last_error TEXT,
+  last_ci_log_path TEXT,
+  last_review_json TEXT,
+
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_issue      ON jobs(repo, issue_number);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim      ON jobs(state, priority, created_at, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_lease      ON jobs(state, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_provider   ON jobs(provider, model_tier, state);
+
+CREATE TABLE IF NOT EXISTS provider_account_state (
+  provider TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'ok',
+  effective_concurrency INTEGER NOT NULL DEFAULT 1,
+  paused_until TEXT,
+  last_error_code TEXT,
+  last_error_message TEXT,
+  consecutive_successes INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS provider_model_state (
+  provider TEXT NOT NULL,
+  model_tier TEXT NOT NULL,
+  model_alias TEXT NOT NULL,
+  effective_model TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ok',
+  effective_concurrency INTEGER NOT NULL DEFAULT 1,
+  fallback_model_alias TEXT,
+  fallback_effective_model TEXT,
+  paused_until TEXT,
+  last_error_code TEXT,
+  last_error_message TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(provider, model_tier)
+);
+
+INSERT OR IGNORE INTO provider_account_state(provider, status, effective_concurrency)
+VALUES ('zai-glm', 'ok', 1);
+
+INSERT OR IGNORE INTO provider_model_state
+  (provider, model_tier, model_alias, effective_model, effective_concurrency)
+VALUES
+  ('zai-glm', 'docs',   'haiku',  'glm-4.7',     1),
+  ('zai-glm', 'normal', 'sonnet', 'glm-4.7',     1),
+  ('zai-glm', 'hard',   'opus',   'glm-5.2[1m]', 1);
+
+CREATE TABLE IF NOT EXISTS repo_circuit_breaker (
+  repo TEXT PRIMARY KEY,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  paused_until TEXT,
+  last_failure_reason TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+MIGRATIONS = [
+    "ALTER TABLE jobs ADD COLUMN priority_reason TEXT DEFAULT ''",
+    "ALTER TABLE jobs ADD COLUMN author_login TEXT DEFAULT ''",
+    "ALTER TABLE jobs ADD COLUMN author_is_member INTEGER DEFAULT 1",
+    "ALTER TABLE jobs ADD COLUMN discussion_state TEXT DEFAULT NULL",
+    "ALTER TABLE jobs ADD COLUMN bot_comment_id TEXT DEFAULT NULL",
+    "ALTER TABLE jobs ADD COLUMN discussion_last_checked_at TEXT DEFAULT NULL",
+    "ALTER TABLE jobs ADD COLUMN discussion_comment_count INTEGER DEFAULT 0",
+    "ALTER TABLE jobs ADD COLUMN depends_on_jobs TEXT DEFAULT '[]'",
+    "ALTER TABLE jobs ADD COLUMN token_input INTEGER DEFAULT 0",
+    "ALTER TABLE jobs ADD COLUMN token_output INTEGER DEFAULT 0",
+]
+
+
+def open_db() -> sqlite3.Connection:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    for migration in MIGRATIONS:
+        try:
+            conn.execute(migration)
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+    # Create discussion index after columns are guaranteed to exist
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_jobs_discussion
+        ON jobs(author_is_member, discussion_state, discussion_last_checked_at)
+    """)
+    conn.commit()
+    return conn
+
+
+def write_status(conn: sqlite3.Connection):
+    """Write a machine-readable status file for external monitoring."""
+    try:
+        stats = conn.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM jobs WHERE state='merged') as merged,
+                (SELECT COUNT(*) FROM jobs WHERE state='max_retry_exceeded') as failed,
+                (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')) as pending,
+                (SELECT COUNT(*) FROM jobs WHERE state='running') as running,
+                (SELECT COUNT(*) FROM jobs WHERE state IN ('rate_limit_paused','quota_exhausted')) as rate_limited,
+                (SELECT COALESCE(SUM(token_input),0) FROM jobs) as total_token_input,
+                (SELECT COALESCE(SUM(token_output),0) FROM jobs) as total_token_output
+        """).fetchone()
+        running_job = conn.execute("""
+            SELECT repo, issue_number, stage, substr(title,1,60) as title
+            FROM jobs WHERE state='running' LIMIT 1
+        """).fetchone()
+        status = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "merged": stats["merged"],
+            "failed": stats["failed"],
+            "pending": stats["pending"],
+            "rate_limited": stats["rate_limited"],
+            "running": stats["running"],
+            "total_tokens": stats["total_token_input"] + stats["total_token_output"],
+            "current_job": dict(running_job) if running_job else None,
+        }
+        with open(STATUS_FILE, "w", encoding="utf-8") as f:
+            json.dump(status, f, indent=2)
+    except Exception as e:
+        log.debug("Could not write status file: %s", e)
