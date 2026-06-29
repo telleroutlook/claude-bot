@@ -217,6 +217,57 @@ def truncate_log(text: str, max_chars: int = 12000) -> str:
 # AI review
 # ---------------------------------------------------------------------------
 
+def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
+    """Direct API call to reviewer model — guarantees JSON output, no multi-turn narrative."""
+    import urllib.request as _urllib_request
+    env = os.environ.copy()
+    token = env.get("ANTHROPIC_AUTH_TOKEN", "")
+    base_url = env.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/anthropic").rstrip("/")
+    if not token:
+        return None
+    model = "glm-5.2" if review_tier == "deep" else "glm-5.2"  # always opus for review
+    try:
+        payload = json.dumps({
+            "model": model,
+            "max_tokens": 800,
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode()
+        req = _urllib_request.Request(
+            f"{base_url}/v1/messages",
+            data=payload,
+            headers={"Content-Type": "application/json",
+                     "x-api-key": token,
+                     "anthropic-version": "2023-06-01"},
+            method="POST",
+        )
+        with _urllib_request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read())
+        text = data["content"][0]["text"].strip()
+        log.info("Direct reviewer API returned %d chars", len(text))
+
+        # Parse JSON — should be clean since we instructed JSON-only output
+        text = re.sub(r"```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```\s*$", "", text).strip()
+        # Direct parse
+        try:
+            result = json.loads(text)
+            if "approved" in result:
+                return result
+        except json.JSONDecodeError:
+            pass
+        # Regex fallback
+        m = re.search(r'\{.*?"approved".*?\}', text, re.DOTALL)
+        if m:
+            result = json.loads(m.group(0))
+            if "approved" in result:
+                return result
+        log.warning("Direct reviewer API: JSON not parseable (len=%d): %r", len(text), text[:200])
+        return None
+    except Exception as e:
+        log.warning("Direct reviewer API failed: %s", e)
+        return None
+
+
 def run_ai_review(worktree_path: str, base_branch: str, title: str,
                   issue_number: int, model_alias: str, effort: str,
                   review_tier: str, repo_cfg: dict, job: sqlite3.Row) -> dict | None:
@@ -246,22 +297,39 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
 
     agent = "deep-reviewer" if review_tier == "deep" else "reviewer"
 
-    prompt = (
-        f"You MUST respond with ONLY a raw JSON object. No markdown, no code fences, no explanation before or after. Start your response with {{ and end with }}.\n\n"
-        f"Review this PR diff for merge safety. Return JSON only.\n\n"
-        f"Issue #{issue_number}:\n{title}\n\n"
-        f"Diff:\n{diff}\n"
+    # Build review prompt
+    review_prompt = (
+        f"You are a strict code reviewer. Respond with ONLY a JSON object, no other text, "
+        f"no markdown, no explanation.\n\n"
+        f"Review this PR diff for merge safety.\n\n"
+        f"Issue #{issue_number}: {title}\n\n"
+        f"Blocking criteria:\n"
+        f"- CI bypass or weakened tests\n"
+        f"- Secret exposure\n"
+        f"- Unrelated large refactor\n"
+        f"- Public API break not in the issue\n"
+        f"- Security-sensitive code without guardrails\n\n"
+        f"Diff:\n{diff}\n\n"
+        f"Respond with ONLY this JSON (no other text):\n"
+        f'{{"approved": true/false, "severity": "none"/"low"/"medium"/"high", '
+        f'"summary": "one sentence", "findings": [], "merge_risk": "low"/"medium"/"high"}}'
     )
 
-    # Reviewer always uses opus (glm-5.2) regardless of implementer model
-    review_model = "opus"
+    # Use direct API call instead of --agent to guarantee JSON output
+    # --agent reviewer does multi-turn conversation and returns narrative text, not JSON
+    review_result = _call_reviewer_api(review_prompt, review_tier)
+    if review_result is not None:
+        return review_result
+
+    # Fallback to --agent if direct API fails
+    log.warning("Direct reviewer API failed, falling back to --agent")
     success, output, _, _ = run_claude(
-        prompt=prompt,
+        prompt=review_prompt,
         worktree_path=worktree_path,
-        model_alias=review_model,   # always opus
+        model_alias="opus",
         effort=effort,
         agent=agent,
-        max_turns=20 if review_tier == "deep" else 10,
+        max_turns=5,
         repo_cfg=repo_cfg,
         job=job,
     )
@@ -344,7 +412,7 @@ Return plain text, no JSON.
 
 def diagnose_failure(repo: str, issue_number: int, title: str,
                      stage: str, retry_count: int, error: str) -> str:
-    """Call glm-4.7 to diagnose a job failure. Returns plain text."""
+    """Call glm-5-turbo to diagnose a job failure. Returns plain text."""
     prompt = DIAGNOSIS_PROMPT.format(
         repo=repo, issue_number=issue_number, title=title,
         stage=stage, retry_count=retry_count,

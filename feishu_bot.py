@@ -540,7 +540,7 @@ After gathering any needed information, respond with ONLY valid JSON:
             messages = [{"role": "user", "content": f"{system_prompt}\n\nUser: {user_text}"}]
 
         payload = json.dumps({
-            "model": "glm-4.7",
+            "model": "glm-5-turbo",
             "max_tokens": 800,
             "tools": tools,
             "messages": messages,
@@ -582,7 +582,7 @@ After gathering any needed information, respond with ONLY valid JSON:
                 {"role": "user", "content": tool_results},
             ]
             payload2 = json.dumps({
-                "model": "glm-4.7",
+                "model": "glm-5-turbo",
                 "max_tokens": 600,
                 "messages": messages_with_tool,
             }).encode()
