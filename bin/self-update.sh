@@ -224,13 +224,15 @@ restore_snapshot() {
 # ---------------------------------------------------------------------------
 
 deploy_code() {
-    # rsync root *.py and bin/ from the source clone into the live bot. The
-    # include/exclude rules mean db.sqlite3, logs/ and .env (which only exist
-    # in $DEPLOY_DIR, never in the source clone) are never touched.
-    log "RSYNC: copying *.py and bin/ from $SRC_REPO to $DEPLOY_DIR"
+    # rsync root *.py, bin/ and migrations/ from the source clone into the live
+    # bot. The include/exclude rules mean db.sqlite3, logs/ and .env (which
+    # only exist in $DEPLOY_DIR, never in the source clone) are never touched.
+    # migrations/ MUST ship so db.run_migrations() can find its .sql files.
+    log "RSYNC: copying *.py, bin/ and migrations/ from $SRC_REPO to $DEPLOY_DIR"
     rsync -a \
         --include='/*.py' \
         --include='/bin/***' \
+        --include='/migrations/***' \
         --exclude='*' \
         "$SRC_REPO/" "$DEPLOY_DIR/" 2>>"$LOG_FILE"
 }
@@ -251,6 +253,38 @@ compile_check() {
         return 1
     fi
     log "COMPILE: all .py files OK"
+    return 0
+}
+
+run_db_migrations() {
+    # Apply pending DB schema migrations against the LIVE db using the NEWLY
+    # deployed code (so call AFTER deploy_code + compile_check, BEFORE the
+    # service restart). Uses db.run_migrations(): a checksum mismatch on an
+    # applied migration or a failed migration raises and we abort + roll back
+    # rather than restarting services on top of a half-migrated DB.
+    #
+    # The migration audit is written to MIGRATION_LOG_FILE
+    # (/srv/claude-bot/watchdog/migration.log) by db.py itself.
+    log "DB MIGRATIONS: applying via db.run_migrations()"
+    local rc=0
+    DB_PATH="$DB_PATH" python3 - "$DEPLOY_DIR" <<'PY' >>"$LOG_FILE" 2>&1 || rc=$?
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import sqlite3
+import db
+conn = sqlite3.connect(os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3"))
+conn.row_factory = sqlite3.Row
+try:
+    db.run_migrations(conn)
+finally:
+    conn.close()
+print("DB MIGRATIONS: ok")
+PY
+    if [ "$rc" -ne 0 ]; then
+        log "DB MIGRATIONS: FAILED (rc=$rc) — aborting deploy"
+        return 1
+    fi
+    log "DB MIGRATIONS: ok"
     return 0
 }
 
@@ -385,7 +419,7 @@ main() {
 
     # --- Step 4: deploy -----------------------------------------------------
     if [ "$DRY_RUN" = "1" ]; then
-        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/, py_compile, then restart: ${RESTART_SERVICES[*]}"
+        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, then restart: ${RESTART_SERVICES[*]}"
         log "=== self-update DRY_RUN end (no changes made) ==="
         return 0
     fi
@@ -423,12 +457,21 @@ main() {
         return 1
     fi
 
-    # 4e. restart services
+    # 4e. db migrations — apply BEFORE restarting services so a worker/scheduler
+    # never starts against a schema that does not match the new code.
+    if ! run_db_migrations; then
+        log "DEPLOY FAIL: db migrations failed — rolling back"
+        restore_snapshot || true
+        file_failure_issue "db.run_migrations failed" "$remote_head"
+        return 1
+    fi
+
+    # 4f. restart services
     log "RESTART: ${RESTART_SERVICES[*]}"
     systemctl restart "${RESTART_SERVICES[@]}" 2>>"$LOG_FILE" || \
         log "WARNING: systemctl restart returned non-zero"
 
-    # 4f. wait, then verify all monitored services are active
+    # 4g. wait, then verify all monitored services are active
     log "WAIT: ${RESTART_WAIT}s before verifying services"
     sleep "$RESTART_WAIT"
     if ! verify_services; then

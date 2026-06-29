@@ -1428,7 +1428,7 @@ def worker_loop(worker_id: str):
     global WORKER_ID, _current_db_path
     WORKER_ID = worker_id
     _current_db_path = DB_PATH
-    conn = open_db()
+    conn = open_db()   # runs db.run_migrations() at startup (issue #8)
     log.info("Worker %s started. DB=%s", worker_id, DB_PATH)
     check_claude_version()
 

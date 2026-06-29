@@ -1368,7 +1368,7 @@ def _cleanup_stale_deps(conn: sqlite3.Connection):
 
 def scheduler_loop():
     global _last_dep_health_check, _dep_cleanup_counter
-    conn = open_db()
+    conn = open_db()   # runs db.run_migrations() at startup (issue #8)
     log.info(
         "Scheduler started. DB=%s repos=%s poll=%ss ai_scoring=%s",
         DB_PATH, REPOS_CONFIG_PATH, POLL_INTERVAL,
