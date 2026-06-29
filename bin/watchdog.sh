@@ -225,11 +225,14 @@ try:
     total_merged = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='merged'").fetchone()[0]
     pending = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0]
     tokens_today = conn.execute("SELECT COALESCE(SUM(token_input+token_output),0) FROM jobs WHERE DATE(finished_at)=DATE('now')").fetchone()[0]
+    avg_tokens = conn.execute("SELECT COALESCE(AVG(token_input+token_output),0) FROM jobs WHERE state='merged' AND token_input>0").fetchone()[0]
+    avg_retries = conn.execute("SELECT COALESCE(AVG(retry_count),0) FROM jobs WHERE state='merged'").fetchone()[0]
     conn.close()
     from notify import notify
     notify(
         f"**今日进度：** 合并 {merged_today} 个 / 累计 {total_merged} 个\n"
         f"**明日队列：** {pending} 个待执行\n"
+        f"**平均消耗：** {int(avg_tokens):,} tokens/任务 | 平均重试 {avg_retries:.1f} 次\n"
         f"**Token 消耗：** {tokens_today:,}",
         feishu_title="📊 每日开发汇总",
         feishu_color="blue"

@@ -554,6 +554,19 @@ def patrol_iteration(repo_cfg: dict, repo_path: str) -> list[dict]:
 # Main patrol run
 # ---------------------------------------------------------------------------
 
+def _is_dismissed(conn: sqlite3.Connection, repo: str, title: str) -> bool:
+    import hashlib
+    title_hash = hashlib.md5(title.lower().encode()).hexdigest()[:12]
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM patrol_dismissed WHERE repo=? AND title_hash=?",
+            (repo, title_hash)
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
 def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bool = True):
     repo = repo_cfg["repo"]
     repo_id = repo_cfg["id"]
@@ -628,6 +641,9 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bo
         keyword = title.split(":")[-1].strip()[:40]
         if issue_already_exists(open_issues, keyword):
             log.info("[%s] Skipping duplicate: %r", repo, title[:60])
+            continue
+        if _is_dismissed(conn, repo, title):
+            log.info("[%s] Skipping previously dismissed suggestion: %r", repo, title[:60])
             continue
         actionable.append(s)
 

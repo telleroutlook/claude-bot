@@ -421,6 +421,23 @@ def handle_card_action(event: dict) -> dict:
             }
 
     elif action == "dismiss":
+        # Record dismissal in DB
+        try:
+            import hashlib
+            title = action_value.get("title", "")
+            repo = action_value.get("repo", "")
+            if title and repo:
+                title_hash = hashlib.md5(title.lower().encode()).hexdigest()[:12]
+                db_conn = sqlite3.connect(DB_PATH, timeout=5)
+                db_conn.execute(
+                    "INSERT OR IGNORE INTO patrol_dismissed(repo, title_hash) VALUES(?,?)",
+                    (repo, title_hash)
+                )
+                db_conn.commit()
+                db_conn.close()
+                log.info("Recorded dismissed suggestion: %s", title[:60])
+        except Exception as e:
+            log.debug("Could not record dismissal: %s", e)
         return {
             "toast": {"type": "info", "content": "已跳过"},
             "card": {

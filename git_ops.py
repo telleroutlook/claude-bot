@@ -109,6 +109,33 @@ def inject_claude_agents(worktree_path: str):
             log.debug("Injected agent: %s", src.name)
 
 
+def _preinstall_deps(worktree_path: str):
+    """Pre-install dependencies so Claude doesn't need to do it."""
+    path = Path(worktree_path)
+    import subprocess as _sp
+
+    # Detect package manager and install
+    if (path / "bun.lock").exists() or (path / "bun.lockb").exists():
+        result = _sp.run(["bun", "install", "--frozen-lockfile"],
+                        cwd=worktree_path, capture_output=True, timeout=120)
+        if result.returncode == 0:
+            log.info("Pre-installed deps with bun in %s", worktree_path)
+        else:
+            log.debug("bun install failed (non-fatal): %s", result.stderr.decode()[:200])
+    elif (path / "package-lock.json").exists():
+        result = _sp.run(["npm", "ci", "--prefer-offline"],
+                        cwd=worktree_path, capture_output=True, timeout=120)
+        if result.returncode == 0:
+            log.info("Pre-installed deps with npm ci in %s", worktree_path)
+        else:
+            log.debug("npm ci failed (non-fatal): %s", result.stderr.decode()[:200])
+    elif (path / "requirements.txt").exists():
+        result = _sp.run(["pip", "install", "-r", "requirements.txt", "-q"],
+                        cwd=worktree_path, capture_output=True, timeout=120)
+        if result.returncode == 0:
+            log.info("Pre-installed Python deps in %s", worktree_path)
+
+
 def create_worktree(bare_repo_path: str, worktree_path: str,
                     branch: str, base_branch: str):
     log.info("Creating worktree at %s (branch %s)", worktree_path, branch)
@@ -128,6 +155,7 @@ def create_worktree(bare_repo_path: str, worktree_path: str,
         git_dir=bare_repo_path,
     )
     inject_claude_agents(worktree_path)
+    _preinstall_deps(worktree_path)
 
 
 def recover_worktree(worktree_path: str, branch: str, base_branch: str):

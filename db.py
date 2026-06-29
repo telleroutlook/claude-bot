@@ -138,6 +138,14 @@ CREATE TABLE IF NOT EXISTS repo_circuit_breaker (
   last_failure_reason TEXT,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS patrol_dismissed (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  title_hash TEXT NOT NULL,
+  dismissed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(repo, title_hash)
+);
 """
 
 MIGRATIONS = [
@@ -151,6 +159,7 @@ MIGRATIONS = [
     "ALTER TABLE jobs ADD COLUMN depends_on_jobs TEXT DEFAULT '[]'",
     "ALTER TABLE jobs ADD COLUMN token_input INTEGER DEFAULT 0",
     "ALTER TABLE jobs ADD COLUMN token_output INTEGER DEFAULT 0",
+    "CREATE TABLE IF NOT EXISTS patrol_dismissed (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, title_hash TEXT NOT NULL, dismissed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(repo, title_hash))",
 ]
 
 
@@ -188,7 +197,10 @@ def write_status(conn: sqlite3.Connection):
                 (SELECT COUNT(*) FROM jobs WHERE state='running') as running,
                 (SELECT COUNT(*) FROM jobs WHERE state IN ('rate_limit_paused','quota_exhausted')) as rate_limited,
                 (SELECT COALESCE(SUM(token_input),0) FROM jobs) as total_token_input,
-                (SELECT COALESCE(SUM(token_output),0) FROM jobs) as total_token_output
+                (SELECT COALESCE(SUM(token_output),0) FROM jobs) as total_token_output,
+                (SELECT COALESCE(AVG(token_input+token_output),0) FROM jobs WHERE state='merged' AND token_input>0) as avg_tokens_per_job,
+                (SELECT COALESCE(AVG(retry_count),0) FROM jobs WHERE state='merged') as avg_retries,
+                (SELECT COUNT(*) FROM jobs WHERE state='merged' AND DATE(finished_at)=DATE('now')) as merged_today
         """).fetchone()
         running_job = conn.execute("""
             SELECT repo, issue_number, stage, substr(title,1,60) as title
@@ -202,6 +214,9 @@ def write_status(conn: sqlite3.Connection):
             "rate_limited": stats["rate_limited"],
             "running": stats["running"],
             "total_tokens": stats["total_token_input"] + stats["total_token_output"],
+            "avg_tokens_per_job": int(stats["avg_tokens_per_job"]),
+            "avg_retries": round(stats["avg_retries"], 1),
+            "merged_today": stats["merged_today"],
             "current_job": dict(running_job) if running_job else None,
         }
         with open(STATUS_FILE, "w", encoding="utf-8") as f:

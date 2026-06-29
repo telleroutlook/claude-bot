@@ -178,6 +178,7 @@ MAX_HARD_JOBS_PER_DAY = int(os.environ.get("MAX_HARD_JOBS_PER_DAY", "1"))
 MAX_ULTRACODE_JOBS_PER_DAY = int(os.environ.get("MAX_ULTRACODE_JOBS_PER_DAY", "0"))
 JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 45 min
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
+MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "3"))  # max parallel jobs across all workers
 
 WORKER_ID = "1"  # overridden by CLI arg
 
@@ -998,6 +999,14 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
 
         if not provider_gate_allows_claim(conn, provider, row["model_tier"]):
             log.debug("Provider gate blocked claim for model_tier=%s", row["model_tier"])
+            return None
+
+        # Global concurrency gate — limit parallel jobs across all workers
+        running_count = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE state IN ('running','reviewing','merging')"
+        ).fetchone()[0]
+        if running_count >= MAX_CONCURRENT_JOBS:
+            log.debug("Concurrency limit reached (%d/%d) — queuing", running_count, MAX_CONCURRENT_JOBS)
             return None
 
         # Repo mode gate: skip discuss_only repos — they have no bare_repo_path

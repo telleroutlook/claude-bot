@@ -249,6 +249,9 @@ def record_repo_failure(conn: sqlite3.Connection, repo: str, reason: str):
     INFRA_ERROR_PATTERNS = (
         "discuss_only", "permanently_excluded", "repo_not_registered",
         "bare_repo_path", "unhandled exception", "KeyError", "hard_timeout",
+        "Review returned no parseable JSON",  # review infrastructure failure, not code failure
+        "review JSON extraction",
+        "max_retry_review",
     )
     if any(p.lower() in reason.lower() for p in INFRA_ERROR_PATTERNS):
         log.debug("Skipping circuit breaker update — infrastructure error, not business failure: %s", reason[:100])
