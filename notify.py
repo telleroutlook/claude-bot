@@ -182,8 +182,9 @@ def notify(text: str, feishu_title: str = "Claude Bot", feishu_color: str = "blu
 def notify_merged(repo: str, issue_number: int, title: str, pr_number: str, tokens: int,
                   merged_today: int = 0, total_merged: int = 0):
     progress = f" (今日第 {merged_today} 个 / 累计 {total_merged} 个)" if merged_today else ""
+    pr_link = f"\n[查看 PR #{pr_number}](https://github.com/{repo}/pull/{pr_number})" if pr_number and str(pr_number) != "0" else ""
     notify(
-        f"**{repo}#{issue_number}**: {title}\nPR #{pr_number} merged ✅ | {tokens:,} tokens{progress}",
+        f"**{repo}#{issue_number}**: {title}\nPR #{pr_number} merged ✅ | {tokens:,} tokens{progress}{pr_link}",
         feishu_title="✅ Merged",
         feishu_color="green",
     )

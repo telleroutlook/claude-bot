@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Minimal HTTP server serving /srv/claude-bot/status.json on port 8765."""
+import glob
 import http.server
 import json
 import os
+import re
+import sqlite3
 from pathlib import Path
 
 STATUS_FILE = os.environ.get("STATUS_FILE", "/srv/claude-bot/status.json")
+DB_PATH = os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3")
+LOG_DIR = os.environ.get("LOG_DIR", "/srv/claude-bot/logs/jobs")
 PORT = int(os.environ.get("STATUS_PORT", "8765"))
 
 
@@ -26,9 +31,87 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_response(503)
                 self.end_headers()
                 self.wfile.write(b'{"error":"status not yet available"}')
+        elif self.path.startswith("/jobs/issue/"):
+            m = re.search(r'/jobs/issue/(\d+)/log', self.path)
+            if m:
+                issue_num = int(m.group(1))
+                self._serve_issue_log(issue_num)
+            else:
+                self.send_response(404)
+                self.end_headers()
+        elif self.path.startswith("/jobs/") and self.path.endswith("/log"):
+            m = re.search(r'/jobs/(\d+)/log', self.path)
+            if m:
+                job_id = int(m.group(1))
+                self._serve_job_log(job_id)
+            else:
+                self.send_response(404)
+                self.end_headers()
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _serve_job_log(self, job_id: int):
+        """Serve last 200 lines of job log."""
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT last_ci_log_path, issue_number, repo FROM jobs WHERE id=?",
+                (job_id,)
+            ).fetchone()
+            conn.close()
+
+            log_path = None
+            if row and row["last_ci_log_path"] and os.path.exists(row["last_ci_log_path"]):
+                log_path = row["last_ci_log_path"]
+            else:
+                pattern = f"{LOG_DIR}/*_job{job_id}_*.log"
+                files = sorted(glob.glob(pattern))
+                if files:
+                    log_path = files[-1]
+
+            if not log_path:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"No log found for this job")
+                return
+
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            last_200 = "".join(lines[-200:])
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(last_200.encode("utf-8"))
+        except Exception as e:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(str(e).encode())
+
+    def _serve_issue_log(self, issue_number: int):
+        """Find most recent job for issue and serve its log."""
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5)
+            row = conn.execute(
+                "SELECT id FROM jobs WHERE issue_number=? ORDER BY id DESC LIMIT 1",
+                (issue_number,)
+            ).fetchone()
+            conn.close()
+            if not row:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"No job found for this issue")
+                return
+            self._serve_job_log(row[0])
+        except Exception as e:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(str(e).encode())
 
 
 if __name__ == "__main__":

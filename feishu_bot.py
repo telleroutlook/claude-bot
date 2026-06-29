@@ -483,58 +483,66 @@ def reply_message(message_id: str, text: str, thread_id: str = ""):
 
 def call_ai_for_command(user_text: str, queue_summary: str = "", history: list[dict] | None = None) -> dict:
     """
-    Use glm-4.7 to understand any natural language message and parse intent.
+    Use glm-4.7 with tool-calling to understand any natural language message.
+    AI decides whether to call db_query_tool or answer directly.
     Returns: {"intent": str, "repo": str, "title": str, "body": str, "response": str}
-    intents: create_issue | query_status | query_queue | query_detail | unknown
     """
     if not ANTHROPIC_AUTH_TOKEN:
         return {"intent": "unknown", "raw": user_text}
 
     known_repos = "\n".join(f"  {k} → {v}" for k, v in REPO_ALIASES.items())
-    context = f"\nCurrent queue summary:\n{queue_summary}" if queue_summary else ""
+    context = f"\nCurrent queue summary (may not contain specific issue details):\n{queue_summary}" if queue_summary else ""
 
-    prompt = f"""You are an intelligent assistant for an autonomous GitHub development bot.
-The user sent you a message in Chinese or English. Understand their intent and respond appropriately.
+    system_prompt = f"""You are an intelligent assistant for an autonomous GitHub development bot.
+You can query the database for specific issue details using the query_issue tool.
 {context}
 
 Known repo aliases:
 {known_repos}
 
-User message: {user_text}
+When the user asks about a specific issue (#N), use the query_issue tool to get accurate status.
+For general questions about the queue or progress, answer from the context above.
 
-Possible intents:
-- create_issue: user wants to create a development task, fix, feature, or issue
-- query_status: user asks what's currently running, recent merges, today's progress, how many done
-- query_queue: user asks what's pending, what's next, how many tasks left, queue status
-- query_detail: user asks a specific question about a task, repo, or the system that needs a thoughtful answer
-- unknown: greeting, small talk, or something unrelated to dev tasks
-
-Return ONLY valid JSON with no extra text:
+After gathering any needed information, respond with ONLY valid JSON:
 {{
-  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "unknown",
-  "repo": "<full repo name, required for create_issue, empty for queries>",
-  "title": "<concise English issue title with prefix fix:/feat:/docs:/test:, only for create_issue>",
+  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "cancel_job" | "requeue_job" | "unknown",
+  "repo": "<full repo name, only for create_issue>",
+  "title": "<English issue title with fix:/feat:/docs: prefix, only for create_issue>",
   "body": "<English acceptance criteria, only for create_issue>",
-  "response": "<helpful Chinese reply for query_detail or unknown intents>"
-}}
+  "response": "<helpful Chinese reply — always provide this for queries>"
+}}"""
 
-Important:
-- For queries: don't just return query_status/query_queue — include a helpful "response" field that answers the question based on the queue summary above
-- For create_issue: title must be English with conventional commit prefix
-- If user asks about progress, recent work, or current status → query_status
-- If user asks what's pending or what runs next → query_queue
-- If repo not mentioned in create_issue, default to "WasmAgent/wasmagent"
-"""
+    # Define tool for AI to call
+    tools = [
+        {
+            "name": "query_issue",
+            "description": "Query the exact status of a specific issue from the development database. Use this when the user asks about a particular issue number like '#7' or '#20'.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "issue_number": {
+                        "type": "integer",
+                        "description": "The GitHub issue number to look up"
+                    }
+                },
+                "required": ["issue_number"]
+            }
+        }
+    ]
 
     try:
         messages = []
         if history:
             messages.extend(history)
-        messages.append({"role": "user", "content": prompt})
+        messages.append({"role": "user", "content": user_text + (f"\n\nSystem context: {system_prompt}" if not history else "")})
+        if not history:
+            # On first message, inject system context
+            messages = [{"role": "user", "content": f"{system_prompt}\n\nUser: {user_text}"}]
 
         payload = json.dumps({
             "model": "glm-4.7",
-            "max_tokens": 600,
+            "max_tokens": 800,
+            "tools": tools,
             "messages": messages,
         }).encode()
         req = urllib.request.Request(
@@ -549,14 +557,102 @@ Important:
         )
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read())
-        text = data["content"][0]["text"].strip()
-        # Strip markdown fences
-        text = re.sub(r"```(?:json)?\s*", "", text)
+
+        # Handle tool use: AI wants to call query_issue
+        tool_results = []
+        final_text = ""
+        for block in data.get("content", []):
+            if block.get("type") == "tool_use" and block.get("name") == "query_issue":
+                issue_number = block.get("input", {}).get("issue_number")
+                if issue_number:
+                    tool_result = db_query_tool(int(issue_number))
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.get("id"),
+                        "content": tool_result,
+                    })
+                    log.info("Tool call: query_issue(#%d) → %s", issue_number, tool_result[:80])
+            elif block.get("type") == "text":
+                final_text = block.get("text", "").strip()
+
+        # If tool was called, do a follow-up call with the tool result
+        if tool_results:
+            messages_with_tool = messages + [
+                {"role": "assistant", "content": data["content"]},
+                {"role": "user", "content": tool_results},
+            ]
+            payload2 = json.dumps({
+                "model": "glm-4.7",
+                "max_tokens": 600,
+                "messages": messages_with_tool,
+            }).encode()
+            req2 = urllib.request.Request(
+                f"{ANTHROPIC_BASE_URL}/v1/messages",
+                data=payload2,
+                headers={"Content-Type": "application/json",
+                         "x-api-key": ANTHROPIC_AUTH_TOKEN,
+                         "anthropic-version": "2023-06-01"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2, timeout=20) as resp2:
+                data2 = json.loads(resp2.read())
+            for block in data2.get("content", []):
+                if block.get("type") == "text":
+                    final_text = block.get("text", "").strip()
+
+        if not final_text:
+            return {"intent": "unknown", "raw": user_text}
+
+        # Parse JSON from final response
+        text = re.sub(r"```(?:json)?\s*", "", final_text)
         text = re.sub(r"\s*```\s*$", "", text).strip()
-        return json.loads(text)
+        # Find JSON object in response
+        m = re.search(r'\{.*\}', text, re.DOTALL)
+        if m:
+            return json.loads(m.group(0))
+        return {"intent": "query_detail", "response": final_text}
+
     except Exception as e:
         log.warning("AI command parse failed: %s", e)
         return {"intent": "unknown", "raw": user_text}
+
+
+def db_query_tool(issue_number: int) -> str:
+    """Tool: query exact status of a specific issue from DB. Called by AI when needed."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("""
+            SELECT issue_number, repo, state, stage, title, pr_number,
+                   finished_at, last_error
+            FROM jobs WHERE issue_number=?
+            ORDER BY id DESC LIMIT 1
+        """, (issue_number,)).fetchone()
+        conn.close()
+        if not row:
+            return f"No record found for #{issue_number} in the database."
+        state_map = {
+            "merged": "completed/merged",
+            "running": "currently running",
+            "reviewing": "under AI review",
+            "pending": "waiting to execute",
+            "fixing": "fixing tests",
+            "remote_ci_failed": "CI failed",
+            "review_failed": "review rejected",
+            "blocked": "blocked",
+            "max_retry_exceeded": "failed (max retries exceeded)",
+        }
+        status = state_map.get(row["state"], row["state"])
+        result = f"Issue #{issue_number}: {row['title']} | Status: {status}"
+        if row["state"] == "merged" and row["finished_at"]:
+            result += f" | Completed: {row['finished_at'][:16]}"
+        if row["pr_number"]:
+            result += f" | PR: #{row['pr_number']}"
+        if row["state"] in ("max_retry_exceeded", "review_failed") and row["last_error"]:
+            result += f" | Error: {row['last_error'][:150]}"
+        return result
+    except Exception as e:
+        return f"DB query error: {e}"
 
 
 def get_queue_summary() -> str:
@@ -646,6 +742,85 @@ def get_queue_summary() -> str:
         return f"无法获取状态：{e}"
 
 
+def _cancel_job(issue_number: int) -> str:
+    """Cancel a running or pending job by issue number."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT id, state, stage, title FROM jobs WHERE issue_number=? ORDER BY id DESC LIMIT 1",
+            (issue_number,)
+        ).fetchone()
+        if not row:
+            conn.close()
+            return f"❓ 没有找到 #{issue_number} 的任务记录。"
+
+        job_id = row["id"]
+        state = row["state"]
+        title = row["title"]
+
+        if state in ("merged", "max_retry_exceeded", "blocked"):
+            conn.close()
+            return f"#{issue_number} {title}\n当前状态「{state}」，无需取消。"
+
+        conn.execute("""
+            UPDATE jobs SET state='blocked', stage='cancelled_by_user',
+                last_error='Cancelled via Feishu bot',
+                lease_owner=NULL, lease_expires_at=NULL,
+                finished_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+        """, (job_id,))
+        conn.commit()
+        conn.close()
+
+        return (
+            f"✅ 已取消 #{issue_number}: {title}\n\n"
+            f"如需重新执行，请回复「重新执行 #{issue_number}」或在 GitHub issue 上重新添加 claude 标签。"
+        )
+    except Exception as e:
+        return f"❌ 取消失败：{e}"
+
+
+def _requeue_job(issue_number: int) -> str:
+    """Re-queue a failed or cancelled job by resetting it to pending."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT id, state, title FROM jobs WHERE issue_number=? ORDER BY id DESC LIMIT 1",
+            (issue_number,)
+        ).fetchone()
+        if not row:
+            conn.close()
+            return f"❓ 没有找到 #{issue_number} 的任务记录。"
+
+        job_id = row["id"]
+        state = row["state"]
+        title = row["title"]
+
+        if state == "merged":
+            conn.close()
+            return f"#{issue_number} {title}\n已合并完成，无需重新执行。"
+
+        if state in ("running", "reviewing"):
+            conn.close()
+            return f"#{issue_number} {title}\n当前正在执行中（状态：{state}），无需重新排队。"
+
+        conn.execute("""
+            UPDATE jobs SET state='pending', stage='requeued_by_user',
+                retry_count=0, last_error=NULL,
+                lease_owner=NULL, lease_expires_at=NULL,
+                finished_at=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+        """, (job_id,))
+        conn.commit()
+        conn.close()
+
+        return f"✅ 已重新排队 #{issue_number}: {title}\n任务将尽快执行。"
+    except Exception as e:
+        return f"❌ 重新排队失败：{e}"
+
+
 def handle_message(event: dict, message_id: str):
     """Process an incoming @bot message. Runs in a background thread."""
     msg_content = event.get("message", {}).get("content", "{}")
@@ -673,23 +848,23 @@ def handle_message(event: dict, message_id: str):
 
     log.info("Processing message from %s: %r", sender, raw_text[:80])
 
-    # Always use AI to understand intent — pass queue summary so AI can answer questions directly
+    # Always use AI with tool-calling — AI decides whether to query DB for specific issues
 
     # Get current queue state to give AI context for answering questions
     queue_summary = get_queue_summary()
 
-    # Get per-chat history for context
-    chat_id = event.get("message", {}).get("chat_id", FEISHU_CHAT_ID)
-    history = _get_history(chat_id)
+    # Per-user conversation history
+    history_key = f"{chat_id}:{sender_open_id}"
+    history = _get_history(history_key)
 
-    # Parse command with AI (glm-4.7 for cost efficiency)
+    # AI handles everything: parses intent, calls query_issue tool if needed, answers
     parsed = call_ai_for_command(raw_text, queue_summary=queue_summary, history=history)
     intent = parsed.get("intent", "unknown")
 
     # Record this exchange in conversation history
-    _add_to_history(chat_id, "user", raw_text)
+    _add_to_history(history_key, "user", raw_text)
     response_text = parsed.get("response", "") or queue_summary
-    _add_to_history(chat_id, "assistant", response_text[:200])
+    _add_to_history(history_key, "assistant", response_text[:200])
 
     if intent == "create_issue":
         repo = parsed.get("repo", "WasmAgent/wasmagent")
@@ -747,6 +922,24 @@ def handle_message(event: dict, message_id: str):
         # AI answered a specific question in the "response" field
         response = parsed.get("response", "").strip()
         reply_message(message_id, response if response else queue_summary)
+
+    elif intent == "cancel_job":
+        m = re.search(r'#(\d+)', raw_text)
+        if not m:
+            reply_message(message_id, "❓ 请指定要取消的任务编号，例如「取消 #20」")
+            return
+        issue_number = int(m.group(1))
+        result = _cancel_job(issue_number)
+        reply_message(message_id, result)
+
+    elif intent == "requeue_job":
+        m = re.search(r'#(\d+)', raw_text)
+        if not m:
+            reply_message(message_id, "❓ 请指定要重新执行的任务编号，例如「重新执行 #20」")
+            return
+        issue_number = int(m.group(1))
+        result = _requeue_job(issue_number)
+        reply_message(message_id, result)
 
     else:
         response = parsed.get("response", "")

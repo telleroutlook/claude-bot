@@ -288,6 +288,20 @@ def wait_for_ci(repo: str, pr_number: str, timeout_s: int = 1200) -> bool:
         )
         stdout = (result.stdout or "") + (result.stderr or "")
         if "no required checks" in stdout.lower() or "no checks" in stdout.lower():
+            # Even with no required checks, fail if there are explicit failures
+            check_result = subprocess.run(
+                ["gh", "pr", "checks", pr_number, "--repo", repo, "--json", "name,conclusion"],
+                capture_output=True, text=True, timeout=30, env=env,
+            )
+            if check_result.returncode == 0 and check_result.stdout.strip():
+                try:
+                    checks = json.loads(check_result.stdout)
+                    failed = [c for c in checks if c.get("conclusion") == "FAILURE"]
+                    if failed:
+                        log.warning("PR has %d failed CI checks: %s", len(failed), [c["name"] for c in failed])
+                        return False
+                except Exception:
+                    pass
             log.info("No required CI checks configured — treating as passed")
             return True
         return result.returncode == 0

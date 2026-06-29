@@ -340,6 +340,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
     conn.execute("UPDATE jobs SET state='merging', stage='merging', updated_at=CURRENT_TIMESTAMP WHERE id=?",
                  (job_id,))
     conn.commit()
+    write_status(conn)
     try:
         merge_pr(repo, pr_number, head_sha)
     except RuntimeError as e:
@@ -505,6 +506,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
                 log.warning("Could not recreate worktree for review: %s", e)
         conn.execute("UPDATE jobs SET state='reviewing', stage='reviewing', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
         conn.commit()
+        write_status(conn)
         pr_url = gh(["pr", "view", pr_number, "--repo", repo, "--json", "url", "-q", ".url"], check=False) or ""
         # Jump directly to review loop (Step 7)
         review_retries = job["review_retry_count"]
@@ -544,8 +546,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         return
     conn.execute("UPDATE jobs SET stage='implementing', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
     conn.commit()
-
-    last_outputs: list[str] = []  # track last 3 Claude outputs to detect stuck loops
+    write_status(conn)
     total_tok_in = 0
     total_tok_out = 0
 
@@ -618,6 +619,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         return
     conn.execute("UPDATE jobs SET stage='local_verify', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
     conn.commit()
+    write_status(conn)
 
     ci_retries = job["ci_retry_count"]
     max_ci = job["max_ci_retries"]
@@ -693,6 +695,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
 
     conn.execute("UPDATE jobs SET stage='pushing', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
     conn.commit()
+    write_status(conn)
 
     try:
         commit_and_push(worktree_path, title, issue_number, branch, base_branch)
@@ -709,6 +712,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     # --- Step 5: create PR ---
     conn.execute("UPDATE jobs SET stage='creating_pr', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
     conn.commit()
+    write_status(conn)
 
     pr_number = create_or_update_pr(repo, base_branch, branch, title, issue_number, test_cmd_str)
     head_sha = get_pr_head_sha(repo, pr_number)
@@ -739,6 +743,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             updated_at=CURRENT_TIMESTAMP WHERE id=?
     """, (job_id,))
     conn.commit()
+    write_status(conn)
 
     remote_ci_retries = 0
     while remote_ci_retries <= max_ci:
@@ -800,6 +805,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     conn.execute("UPDATE jobs SET state='reviewing', stage='reviewing', updated_at=CURRENT_TIMESTAMP WHERE id=?",
                  (job_id,))
     conn.commit()
+    write_status(conn)
     pr_url = gh(["pr", "view", pr_number, "--repo", repo, "--json", "url", "-q", ".url"], check=False) or ""
     # Write accumulated token usage to DB
     conn.execute("UPDATE jobs SET token_input=token_input+?, token_output=token_output+?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -887,8 +893,12 @@ def mark_max_retry(conn: sqlite3.Connection, job_id: int, stage: str, reason: st
         try:
             deps = json.loads(dep_row["depends_on_jobs"] or "[]")
             deps = [d for d in deps if d != job_id]
-            conn.execute("UPDATE jobs SET depends_on_jobs=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                         (json.dumps(deps), dep_row["id"]))
+            # Boost priority: subtract 10 (lower number = higher priority), floor at 1
+            conn.execute("""
+                UPDATE jobs SET depends_on_jobs=?,
+                    priority=MAX(1, priority-10),
+                    updated_at=CURRENT_TIMESTAMP WHERE id=?
+            """, (json.dumps(deps), dep_row["id"]))
         except Exception:
             pass
     conn.commit()

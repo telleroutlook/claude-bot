@@ -594,7 +594,7 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bo
     # Also skip if this repo already has many pending bot jobs
     pending_bot_jobs = conn.execute("""
         SELECT COUNT(*) FROM jobs
-        WHERE repo=? AND state IN ('pending','fixing','remote_ci_failed','review_failed')
+        WHERE state IN ('pending','fixing','remote_ci_failed','review_failed') AND repo=?
     """, (repo,)).fetchone()[0]
     if pending_bot_jobs >= 5:
         log.info("[%s] %d pending bot jobs — skipping patrol to avoid competing", repo, pending_bot_jobs)

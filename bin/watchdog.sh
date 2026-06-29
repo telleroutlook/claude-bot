@@ -207,6 +207,39 @@ SELECT
     find "$WATCHDOG_STATE_DIR" -name "token-report-*.done" -mtime +7 -delete 2>/dev/null || true
 fi
 
+# Daily summary Feishu notification (sent at 10 PM local time ± 30min window)
+HOUR=$(date +%H)
+SUMMARY_FLAG="$WATCHDOG_STATE_DIR/daily-summary-$(date +%Y-%m-%d).flag"
+if [ "$HOUR" -ge 22 ] && [ ! -f "$SUMMARY_FLAG" ] && [ -f "$DB_PATH" ]; then
+    touch "$SUMMARY_FLAG"
+    find "$WATCHDOG_STATE_DIR" -name "daily-summary-*.flag" -mtime +7 -delete 2>/dev/null || true
+    if [ -n "${FEISHU_WEBHOOK_URL:-}" ]; then
+        python3 - <<PYEOF 2>/dev/null || true
+import os, sys, sqlite3
+sys.path.insert(0, '/srv/claude-bot')
+os.environ.setdefault('FEISHU_WEBHOOK_URL', '$FEISHU_WEBHOOK_URL')
+os.environ.setdefault('FEISHU_SIGN_KEY', '${FEISHU_SIGN_KEY:-}')
+try:
+    conn = sqlite3.connect('$DB_PATH', timeout=5)
+    merged_today = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='merged' AND DATE(finished_at)=DATE('now')").fetchone()[0]
+    total_merged = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='merged'").fetchone()[0]
+    pending = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0]
+    tokens_today = conn.execute("SELECT COALESCE(SUM(token_input+token_output),0) FROM jobs WHERE DATE(finished_at)=DATE('now')").fetchone()[0]
+    conn.close()
+    from notify import notify
+    notify(
+        f"**今日进度：** 合并 {merged_today} 个 / 累计 {total_merged} 个\n"
+        f"**明日队列：** {pending} 个待执行\n"
+        f"**Token 消耗：** {tokens_today:,}",
+        feishu_title="📊 每日开发汇总",
+        feishu_color="blue"
+    )
+except Exception as e:
+    print(e)
+PYEOF
+    fi
+fi
+
 # Append daily metrics to metrics.jsonl (Fix 7: historical metrics)
 METRICS_FILE="/srv/claude-bot/metrics.jsonl"
 METRICS_DATE=$(date +%Y-%m-%d)
