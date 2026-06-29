@@ -657,6 +657,8 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bo
 
     if not actionable:
         log.info("[%s] All suggestions were duplicates", repo)
+        if all_suggestions:
+            log.info("[%s] %d suggestion(s) were duplicates or already dismissed — nothing new to file", repo, len(all_suggestions))
         mark_patrolled(repo)
         return
 
@@ -692,6 +694,8 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bo
                 filed += 1
                 open_issues.append({"number": 0, "title": title, "labels": []})
         log.info("[%s] Filed %d issue(s) from patrol", repo, filed)
+        if filed == 0 and actionable:
+            log.info("[%s] %d suggestion(s) were duplicates or already dismissed — nothing new to file", repo, len(actionable))
 
     mark_patrolled(repo)
 

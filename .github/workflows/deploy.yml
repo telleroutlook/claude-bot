@@ -24,17 +24,22 @@ jobs:
             git reset --hard origin/main
             chmod -R o+rX /root/github/claude-bot/
 
-            # Graceful deploy: signal worker to stop after current job (SIGHUP), then restart other services
-            # Worker uses graceful shutdown — it will finish current job first
-            systemctl reload-or-restart claude-feishu-bot || true
-            systemctl reload-or-restart claude-patrol.timer || true
-            systemctl reload-or-restart claude-scheduler || true
-
-            # For worker: send SIGHUP (graceful) instead of restart
-            # It will stop after current job completes (up to 1h with TimeoutStopSec=3600)
-            # Then systemd will restart it automatically with Restart=always
+            # Graceful deploy: wait for worker to finish current job
             systemctl kill --signal=SIGHUP claude-worker@1 2>/dev/null || true
 
-            sleep 5
+            # Wait up to 120 seconds for worker to stop gracefully
+            for i in $(seq 1 24); do
+              if ! systemctl is-active --quiet claude-worker@1; then
+                echo "Worker stopped after ${i}x5s"
+                break
+              fi
+              sleep 5
+            done
+
+            # Now reload other services (they don't need graceful wait)
+            systemctl reload-or-restart claude-feishu-bot 2>/dev/null || true
+            systemctl reload-or-restart claude-scheduler 2>/dev/null || true
+
+            sleep 3
             systemctl is-active claude-scheduler claude-worker@1
             echo "Deploy complete: $(git log --oneline -1)"

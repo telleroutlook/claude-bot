@@ -522,7 +522,7 @@ For general questions about the queue or progress, answer from the context above
 
 After gathering any needed information, respond with ONLY valid JSON:
 {{
-  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "cancel_job" | "requeue_job" | "list_dismissed" | "unknown",
+  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "cancel_job" | "requeue_job" | "list_dismissed" | "query_history" | "unknown",
   "repo": "<full repo name, only for create_issue>",
   "title": "<English issue title with fix:/feat:/docs: prefix, only for create_issue>",
   "body": "<English acceptance criteria, only for create_issue>",
@@ -862,6 +862,32 @@ def _list_dismissed_suggestions() -> str:
         return f"查询失败：{e}"
 
 
+def _get_today_history() -> str:
+    """Return what got merged today."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.row_factory = sqlite3.Row
+        merged = conn.execute("""
+            SELECT issue_number, repo, substr(title,1,50) as title,
+                   finished_at, token_input+token_output as tokens
+            FROM jobs
+            WHERE state='merged' AND DATE(finished_at)=DATE('now')
+            ORDER BY finished_at DESC
+        """).fetchall()
+        conn.close()
+        if not merged:
+            return "📋 今天还没有完成任何任务。"
+        lines = [f"📋 **今日已完成 {len(merged)} 个任务：**"]
+        for j in merged:
+            repo_short = j["repo"].split("/")[-1]
+            ts = j["finished_at"][:16] if j["finished_at"] else "?"
+            tok = f" ({j['tokens']:,}t)" if j["tokens"] else ""
+            lines.append(f"  ✅ {repo_short}#{j['issue_number']}: {j['title']}{tok} [{ts}]")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"查询失败：{e}"
+
+
 def handle_message(event: dict, message_id: str):
     """Process an incoming @bot message. Runs in a background thread."""
     msg_content = event.get("message", {}).get("content", "{}")
@@ -893,6 +919,10 @@ def handle_message(event: dict, message_id: str):
 
     # Get current queue state to give AI context for answering questions
     queue_summary = get_queue_summary()
+    # Add today's history to context for better AI answers
+    today_history = _get_today_history()
+    if "今日已完成" in today_history and "0 个" not in today_history:
+        queue_summary += f"\n\n{today_history}"
 
     # Per-user conversation history
     history_key = f"{chat_id}:{sender_open_id}"
@@ -985,6 +1015,10 @@ def handle_message(event: dict, message_id: str):
     elif intent == "list_dismissed":
         result = _list_dismissed_suggestions()
         reply_message(message_id, result)
+
+    elif intent == "query_history":
+        history_summary = _get_today_history()
+        reply_message(message_id, history_summary)
 
     else:
         response = parsed.get("response", "")

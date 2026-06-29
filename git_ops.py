@@ -121,14 +121,14 @@ def _preinstall_deps(worktree_path: str):
         if result.returncode == 0:
             log.info("Pre-installed deps with bun in %s", worktree_path)
         else:
-            log.debug("bun install failed (non-fatal): %s", result.stderr.decode()[:200])
+            log.info("preinstall: bun failed (non-fatal, Claude will handle): %s", result.stderr.decode()[:200])
     elif (path / "package-lock.json").exists():
         result = _sp.run(["npm", "ci", "--prefer-offline"],
                         cwd=worktree_path, capture_output=True, timeout=120)
         if result.returncode == 0:
             log.info("Pre-installed deps with npm ci in %s", worktree_path)
         else:
-            log.debug("npm ci failed (non-fatal): %s", result.stderr.decode()[:200])
+            log.info("preinstall: npm ci failed (non-fatal, Claude will handle): %s", result.stderr.decode()[:200])
     elif (path / "requirements.txt").exists():
         result = _sp.run(["pip", "install", "-r", "requirements.txt", "-q"],
                         cwd=worktree_path, capture_output=True, timeout=120)

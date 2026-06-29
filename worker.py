@@ -177,6 +177,7 @@ MAX_NORMAL_JOBS_PER_DAY = int(os.environ.get("MAX_NORMAL_JOBS_PER_DAY", "5"))
 MAX_HARD_JOBS_PER_DAY = int(os.environ.get("MAX_HARD_JOBS_PER_DAY", "1"))
 MAX_ULTRACODE_JOBS_PER_DAY = int(os.environ.get("MAX_ULTRACODE_JOBS_PER_DAY", "0"))
 JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 45 min
+TOKEN_ALERT_THRESHOLD = int(os.environ.get("TOKEN_ALERT_THRESHOLD", "80000"))
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))  # default 2, drops to 1 after rate limit
 MAX_CONCURRENT_AFTER_RATELIMIT = int(os.environ.get("MAX_CONCURRENT_AFTER_RATELIMIT", "1"))
@@ -375,6 +376,21 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
     record_provider_success(conn, "zai-glm")
     record_repo_success(conn, repo)
     log.info("Job %d merged: %s#%d", job_id, repo, issue_number)
+
+    # Alert if job consumed unusually many tokens
+    job_tokens = total_tok_in + total_tok_out
+    if job_tokens > TOKEN_ALERT_THRESHOLD:
+        try:
+            from notify import notify
+            notify(
+                f"⚠️ 高 Token 消耗：{job_tokens:,} tokens\n"
+                f"**{repo}#{issue_number}**: {title}\n"
+                f"超过告警阈值 {TOKEN_ALERT_THRESHOLD:,}，请检查是否有异常。",
+                feishu_title="⚠️ Token 超限告警",
+                feishu_color="orange",
+            )
+        except Exception:
+            pass
 
     # Verify main is still healthy
     repo_cfg2 = repo_config_for_job(repo)

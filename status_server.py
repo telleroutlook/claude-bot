@@ -31,6 +31,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_response(503)
                 self.end_headers()
                 self.wfile.write(b'{"error":"status not yet available"}')
+        elif self.path == "/metrics" or self.path == "/metrics.json":
+            self._serve_metrics()
         elif self.path.startswith("/jobs/issue/"):
             m = re.search(r'/jobs/issue/(\d+)/log', self.path)
             if m:
@@ -50,6 +52,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _serve_metrics(self):
+        import os, json
+        metrics_file = os.environ.get("METRICS_FILE", "/srv/claude-bot/metrics.jsonl")
+        try:
+            if not os.path.exists(metrics_file):
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error": "no metrics yet"}')
+                return
+            with open(metrics_file, encoding="utf-8") as f:
+                lines = [l.strip() for l in f if l.strip()]
+            # Return last 7 entries
+            last_7 = lines[-7:]
+            data = [json.loads(l) for l in last_7]
+            body = json.dumps({"metrics": data, "days": len(data)}, indent=2).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+        except Exception as e:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(str(e).encode())
 
     def _serve_job_log(self, job_id: int):
         """Serve last 200 lines of job log."""
