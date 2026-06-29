@@ -36,7 +36,7 @@ except ImportError:
 # Module imports from extracted packages
 # ---------------------------------------------------------------------------
 
-from db import open_db, write_status
+from db import open_db, write_status, get_executable_repos as _get_executable_repos
 from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
     repo_circuit_open, record_repo_failure, record_repo_success,
@@ -206,35 +206,6 @@ log = logging.getLogger("worker")
 def load_repos_yml() -> dict:
     with open(REPOS_CONFIG_PATH, encoding="utf-8") as f:
         return yaml.safe_load(f)
-
-
-_executable_repos_cache: list[str] = []
-_executable_repos_mtime: float = 0.0
-
-
-def _get_executable_repos() -> list[str]:
-    """Return list of repo names that are full-mode with bare_repo_path configured.
-    Cached with 60s TTL, invalidated when repos.yml changes.
-    This is the single source of truth for what claim_job will consider."""
-    global _executable_repos_cache, _executable_repos_mtime
-    try:
-        mtime = os.path.getmtime(REPOS_CONFIG_PATH)
-        if mtime == _executable_repos_mtime and _executable_repos_cache:
-            return _executable_repos_cache
-        cfg = load_repos_yml()
-        repos = [
-            r["repo"] for r in cfg.get("repositories", [])
-            if r.get("enabled", True)
-            and r.get("mode", "full") == "full"
-            and r.get("bare_repo_path")
-        ]
-        _executable_repos_cache = repos
-        _executable_repos_mtime = mtime
-        log.debug("Executable repos: %s", repos)
-        return repos
-    except Exception as e:
-        log.warning("Could not load executable repos: %s — using cache", e)
-        return _executable_repos_cache or []
 
 
 def repo_config_for_job(job_repo: str) -> dict:
@@ -427,7 +398,17 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             (job_id,),
         ).fetchone()
         total_tokens = tok_row["total"] if tok_row else 0
-        notify_merged(repo, issue_number, title, pr_number, total_tokens)
+        try:
+            merged_today = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE state='merged' AND DATE(finished_at)=DATE('now')"
+            ).fetchone()[0]
+            total_merged = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE state='merged'"
+            ).fetchone()[0]
+            notify_merged(repo, issue_number, title, pr_number, total_tokens,
+                          merged_today=merged_today, total_merged=total_merged)
+        except Exception:
+            notify_merged(repo, issue_number, title, pr_number, total_tokens)
     except Exception:
         pass
     try:

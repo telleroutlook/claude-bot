@@ -44,6 +44,21 @@ DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 # Fix 6: High-risk command keywords
 DANGEROUS_KEYWORDS = ("delete", "remove", "drop", "clear", "destroy", "wipe", "rollback", "revert", "reset")
 
+# Fix 7: Per-chat conversation history (in-memory, reset on restart — acceptable)
+_conversation_history: dict[str, list[dict]] = {}  # chat_id → list of {role, content}
+MAX_HISTORY = 5
+
+
+def _get_history(chat_id: str) -> list[dict]:
+    return _conversation_history.get(chat_id, [])
+
+
+def _add_to_history(chat_id: str, role: str, content: str):
+    history = _conversation_history.setdefault(chat_id, [])
+    history.append({"role": role, "content": content[:500]})
+    if len(history) > MAX_HISTORY * 2:  # user+assistant pairs
+        _conversation_history[chat_id] = history[-(MAX_HISTORY * 2):]
+
 # Repo alias → full repo name
 REPO_ALIASES: dict[str, str] = {
     "ati": "WasmAgent/agent-trust-infra",
@@ -466,7 +481,7 @@ def reply_message(message_id: str, text: str, thread_id: str = ""):
         send_text_to_group(text)
 
 
-def call_ai_for_command(user_text: str, queue_summary: str = "") -> dict:
+def call_ai_for_command(user_text: str, queue_summary: str = "", history: list[dict] | None = None) -> dict:
     """
     Use glm-4.7 to understand any natural language message and parse intent.
     Returns: {"intent": str, "repo": str, "title": str, "body": str, "response": str}
@@ -512,10 +527,15 @@ Important:
 """
 
     try:
+        messages = []
+        if history:
+            messages.extend(history)
+        messages.append({"role": "user", "content": prompt})
+
         payload = json.dumps({
             "model": "glm-4.7",
             "max_tokens": 600,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
         }).encode()
         req = urllib.request.Request(
             f"{ANTHROPIC_BASE_URL}/v1/messages",
@@ -630,9 +650,18 @@ def handle_message(event: dict, message_id: str):
     # Get current queue state to give AI context for answering questions
     queue_summary = get_queue_summary()
 
+    # Get per-chat history for context
+    chat_id = event.get("message", {}).get("chat_id", FEISHU_CHAT_ID)
+    history = _get_history(chat_id)
+
     # Parse command with AI (glm-4.7 for cost efficiency)
-    parsed = call_ai_for_command(raw_text, queue_summary=queue_summary)
+    parsed = call_ai_for_command(raw_text, queue_summary=queue_summary, history=history)
     intent = parsed.get("intent", "unknown")
+
+    # Record this exchange in conversation history
+    _add_to_history(chat_id, "user", raw_text)
+    response_text = parsed.get("response", "") or queue_summary
+    _add_to_history(chat_id, "assistant", response_text[:200])
 
     if intent == "create_issue":
         repo = parsed.get("repo", "WasmAgent/wasmagent")

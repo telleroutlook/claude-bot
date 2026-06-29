@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sqlite3
+import yaml
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -179,7 +180,10 @@ def write_status(conn: sqlite3.Connection):
         stats = conn.execute("""
             SELECT
                 (SELECT COUNT(*) FROM jobs WHERE state='merged') as merged,
-                (SELECT COUNT(*) FROM jobs WHERE state='max_retry_exceeded') as failed,
+                (SELECT COUNT(*) FROM jobs
+                 WHERE state='max_retry_exceeded'
+                 AND stage NOT IN ('permanently_excluded', 'discuss_only_mode', 'repo_not_registered')
+                ) as failed,
                 (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')) as pending,
                 (SELECT COUNT(*) FROM jobs WHERE state='running') as running,
                 (SELECT COUNT(*) FROM jobs WHERE state IN ('rate_limit_paused','quota_exhausted')) as rate_limited,
@@ -204,3 +208,35 @@ def write_status(conn: sqlite3.Connection):
             json.dump(status, f, indent=2)
     except Exception as e:
         log.debug("Could not write status file: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# Executable repos (shared by worker and scheduler)
+# ---------------------------------------------------------------------------
+
+REPOS_CONFIG_PATH = os.environ.get("REPOS_CONFIG_PATH", "/srv/claude-bot/repos.yml")
+
+_executable_repos_cache: list[str] = []
+_executable_repos_mtime: float = 0.0
+
+
+def get_executable_repos() -> list[str]:
+    """Return full-mode repos with bare_repo_path. Cached with mtime invalidation."""
+    global _executable_repos_cache, _executable_repos_mtime
+    try:
+        mtime = Path(REPOS_CONFIG_PATH).stat().st_mtime
+        if mtime == _executable_repos_mtime and _executable_repos_cache:
+            return _executable_repos_cache
+        with open(REPOS_CONFIG_PATH, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        repos = [
+            r["repo"] for r in cfg.get("repositories", [])
+            if r.get("enabled", True)
+            and r.get("mode", "full") == "full"
+            and r.get("bare_repo_path")
+        ]
+        _executable_repos_cache = repos
+        _executable_repos_mtime = mtime
+        return repos
+    except Exception:
+        return _executable_repos_cache or []

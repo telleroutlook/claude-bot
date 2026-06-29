@@ -274,3 +274,38 @@ if [ -f "$WATCHDOG_STATE_DIR/watchdog.log" ]; then
     tail -500 "$WATCHDOG_STATE_DIR/watchdog.log" > "$WATCHDOG_STATE_DIR/watchdog.log.tmp" \
         && mv "$WATCHDOG_STATE_DIR/watchdog.log.tmp" "$WATCHDOG_STATE_DIR/watchdog.log"
 fi
+
+# Disk usage alert
+DISK_PCT=$(df / | awk 'NR==2{gsub(/%/,""); print $5}')
+if [ -n "$DISK_PCT" ] && [ "$DISK_PCT" -gt 80 ]; then
+    echo "$(date -u) WARNING: disk usage ${DISK_PCT}%" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+    DISK_ALERT_FLAG="$WATCHDOG_STATE_DIR/disk-alert-$(date +%Y-%m-%d).flag"
+    if [ ! -f "$DISK_ALERT_FLAG" ]; then
+        touch "$DISK_ALERT_FLAG"
+        if [ -n "$FEISHU_WEBHOOK_URL" ]; then
+            python3 - <<PYEOF 2>/dev/null || true
+import os, sys
+sys.path.insert(0, '/srv/claude-bot')
+os.environ.setdefault('FEISHU_WEBHOOK_URL', '$FEISHU_WEBHOOK_URL')
+os.environ.setdefault('FEISHU_SIGN_KEY', '${FEISHU_SIGN_KEY:-}')
+try:
+    from notify import notify
+    notify("磁盘使用率 **${DISK_PCT}%**，请及时清理日志或数据", feishu_title="⚠️ 磁盘空间不足", feishu_color="red")
+except Exception as e:
+    print(e)
+PYEOF
+        fi
+    fi
+fi
+# Clean old disk alert flags (keep 3 days)
+find "$WATCHDOG_STATE_DIR" -name "disk-alert-*.flag" -mtime +3 -delete 2>/dev/null || true
+
+# Weekly VACUUM to reclaim space from deleted rows
+VACUUM_FLAG="$WATCHDOG_STATE_DIR/vacuum-$(date +%Y-%W).flag"
+if [ ! -f "$VACUUM_FLAG" ] && [ -f "$DB_PATH" ]; then
+    sqlite3 "$DB_PATH" "VACUUM;" 2>/dev/null && \
+        echo "$(date -u) DB VACUUM complete" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+    touch "$VACUUM_FLAG"
+    # Keep only 4 weeks of flags
+    find "$WATCHDOG_STATE_DIR" -name "vacuum-*.flag" -mtime +30 -delete 2>/dev/null || true
+fi

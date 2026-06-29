@@ -245,6 +245,15 @@ def repo_circuit_open(conn: sqlite3.Connection, repo: str) -> bool:
 
 
 def record_repo_failure(conn: sqlite3.Connection, repo: str, reason: str):
+    # Don't trip circuit breaker on infrastructure errors — only real code failures
+    INFRA_ERROR_PATTERNS = (
+        "discuss_only", "permanently_excluded", "repo_not_registered",
+        "bare_repo_path", "unhandled exception", "KeyError", "hard_timeout",
+    )
+    if any(p.lower() in reason.lower() for p in INFRA_ERROR_PATTERNS):
+        log.debug("Skipping circuit breaker update — infrastructure error, not business failure: %s", reason[:100])
+        return
+
     from datetime import timedelta
     from git_ops import gh
     conn.execute("""

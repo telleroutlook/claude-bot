@@ -554,7 +554,7 @@ def patrol_iteration(repo_cfg: dict, repo_path: str) -> list[dict]:
 # Main patrol run
 # ---------------------------------------------------------------------------
 
-def run_patrol(repo_cfg: dict, conn: sqlite3.Connection):
+def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bool = True):
     repo = repo_cfg["repo"]
     repo_id = repo_cfg["id"]
     log.info("=== Patrol start: %s ===", repo)
@@ -662,7 +662,8 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection):
                 f"_Filed by automated patrol ({patrol_fn_name(s)}) on "
                 f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}._"
             )
-            result = file_issue(repo, title, body_with_context, labels=["claude", "patrol"])
+            result = file_issue(repo, title, body_with_context,
+                               labels=["claude", "patrol"] if patrol_auto_execute else ["patrol"])
             if result:
                 filed += 1
                 open_issues.append({"number": 0, "title": title, "labels": []})
@@ -696,9 +697,13 @@ def main():
     pending_count = conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')"
     ).fetchone()[0]
-    if pending_count > 10:
-        log.info("Queue depth %d > 10 — patrol skipped to avoid overflow", pending_count)
+    if pending_count >= 10:
+        log.info("Queue depth %d >= 10 — patrol skipped to avoid overflow", pending_count)
         sys.exit(0)
+
+    # When queue is moderate (5-9), send patrol suggestion as Feishu card only
+    # (no claude label = no auto-execution, user decides)
+    patrol_auto_execute = pending_count < 5
 
     repos = full_mode_repos()
     if not repos:
@@ -724,7 +729,7 @@ def main():
             env={**os.environ, "GH_TOKEN": GH_TOKEN},
         )
 
-    run_patrol(repo_cfg, conn)
+    run_patrol(repo_cfg, conn, patrol_auto_execute=patrol_auto_execute)
 
 
 if __name__ == "__main__":

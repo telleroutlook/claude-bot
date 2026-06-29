@@ -1362,9 +1362,7 @@ def scheduler_loop():
                 if _repos_needing_dep_reanalysis:
                     reanalyze_existing_deps(conn, repos=list(_repos_needing_dep_reanalysis))
                     _repos_needing_dep_reanalysis.clear()
-                elif not new_member_jobs:
-                    # Fallback: periodic full scan when nothing else triggered it
-                    reanalyze_existing_deps(conn)
+                # else: skip entirely — no dep changes this cycle (no full-scan fallback)
             else:
                 _repos_needing_dep_reanalysis.clear()
 
