@@ -698,9 +698,10 @@ def handle_message(event: dict, message_id: str):
         else:
             reply_message(message_id,
                 "🤖 我可以帮你：\n"
-                "• **创建任务**：「ati fix: 问题描述」「was feat: 新功能」\n"
-                "• **查看进度**：「进度如何」「还有几个任务」「当前在做什么」\n\n"
-                "仓库简称：ati=agent-trust-infra, was=wasmagent, js=wasmagent-js, bs=bscode"
+                "• **创建任务**：描述要做什么，指定仓库（如「ati」「was」「bs」）\n"
+                "• **查询进度**：用自然语言问，比如「进度如何」「还有几个」「在做什么」\n\n"
+                "仓库简称：ati=agent-trust-infra, was=wasmagent, js=wasmagent-js, bs=bscode\n"
+                "无需遵循固定格式，直接问就好。"
             )
 
 
