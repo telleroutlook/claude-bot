@@ -208,12 +208,16 @@ def write_status(conn: sqlite3.Connection):
             SELECT repo, issue_number, stage, substr(title,1,60) as title
             FROM jobs WHERE state='running' LIMIT 1
         """).fetchone()
+        rate_limit_resumes = conn.execute("""
+            SELECT MAX(next_retry_at) FROM jobs WHERE state='rate_limit_paused'
+        """).fetchone()[0]
         status = {
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "merged": stats["merged"],
             "failed": stats["failed"],
             "pending": stats["pending"],
             "rate_limited": stats["rate_limited"],
+            "rate_limited_resumes_at": rate_limit_resumes,
             "running": stats["running"],
             "total_tokens": stats["total_token_input"] + stats["total_token_output"],
             "avg_tokens_per_job": int(stats["avg_tokens_per_job"]),
@@ -221,6 +225,15 @@ def write_status(conn: sqlite3.Connection):
             "merged_today": stats["merged_today"],
             "current_job": dict(running_job) if running_job else None,
         }
+        retry_reasons = conn.execute("""
+            SELECT stage, COUNT(*) as cnt
+            FROM jobs
+            WHERE retry_count > 0 OR ci_retry_count > 0
+            GROUP BY stage
+            ORDER BY cnt DESC
+            LIMIT 5
+        """).fetchall()
+        status["retry_breakdown"] = {r["stage"]: r["cnt"] for r in retry_reasons}
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
             json.dump(status, f, indent=2)
     except Exception as e:

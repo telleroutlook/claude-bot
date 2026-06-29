@@ -191,16 +191,30 @@ def handle_provider_error(conn: sqlite3.Connection, job_id: int, provider: str,
         WHERE provider=?
     """, (error_type, eff_conc, pause_until, code, error_text[:500], provider))
 
-    conn.execute("""
-        UPDATE jobs
-        SET state=?, provider_status=?, next_retry_at=?,
-            last_provider_error_code=?, last_provider_error_message=?,
-            provider_retry_count=provider_retry_count+1,
-            rate_limit_count=rate_limit_count+1,
-            lease_owner=NULL, lease_expires_at=NULL,
-            updated_at=CURRENT_TIMESTAMP
-        WHERE id=?
-    """, (job_state, error_type, pause_until, code, error_text[:500], job_id))
+    if job_state in ("rate_limit_paused", "quota_exhausted"):
+        # Preserve worktree_path so the job can resume without recreating the worktree
+        conn.execute("""
+            UPDATE jobs
+            SET state=?, provider_status=?, next_retry_at=?,
+                last_provider_error_code=?, last_provider_error_message=?,
+                provider_retry_count=provider_retry_count+1,
+                rate_limit_count=rate_limit_count+1,
+                lease_owner=NULL, lease_expires_at=NULL,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+        """, (job_state, error_type, pause_until, code, error_text[:500], job_id))
+    else:
+        conn.execute("""
+            UPDATE jobs
+            SET state=?, provider_status=?, next_retry_at=?,
+                last_provider_error_code=?, last_provider_error_message=?,
+                provider_retry_count=provider_retry_count+1,
+                rate_limit_count=rate_limit_count+1,
+                worktree_path=NULL, branch=NULL,
+                lease_owner=NULL, lease_expires_at=NULL,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+        """, (job_state, error_type, pause_until, code, error_text[:500], job_id))
 
     conn.commit()
     log.warning("Provider error [%s/%s] job=%d paused until %s", error_type, code, job_id, pause_until)

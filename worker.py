@@ -732,7 +732,11 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     conn.commit()
     write_status(conn)
 
-    pr_number = create_or_update_pr(repo, base_branch, branch, title, issue_number, test_cmd_str)
+    pr_number = create_or_update_pr(
+        repo, base_branch, branch, title, issue_number, test_cmd_str,
+        tokens=total_tok_in + total_tok_out,
+        retries=job["ci_retry_count"],
+    )
     head_sha = get_pr_head_sha(repo, pr_number)
 
     # Post progress comment to the original issue
@@ -1032,6 +1036,36 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                       running_count, effective_concurrency,
                       " [rate-limit cooldown]" if recent_rate_limit else "")
             return None
+
+        # Per-repo concurrency: same repo jobs run sequentially to avoid conflict
+        repo_running = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE state IN ('running','reviewing','merging') AND repo=?",
+            (row["repo"],)
+        ).fetchone()[0]
+        if repo_running > 0:
+            log.debug("Repo %s has %d running jobs — queuing next one", row["repo"], repo_running)
+            other_repos = [r for r in executable_repos if r != row["repo"]]
+            if other_repos:
+                other_ph = ",".join("?" * len(other_repos))
+                alt_row = conn.execute(f"""
+                    SELECT * FROM jobs
+                    WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+                      AND repo IN ({other_ph})
+                      AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                      AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
+                      AND NOT EXISTS (
+                        SELECT 1 FROM jobs dep
+                        WHERE dep.id IN (SELECT value FROM json_each(jobs.depends_on_jobs))
+                        AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked')
+                      )
+                    ORDER BY priority ASC, created_at ASC LIMIT 1
+                """, other_repos).fetchone()
+                if alt_row:
+                    row = alt_row
+                else:
+                    return None  # no other repo available, wait
+            else:
+                return None
 
         # Repo mode gate: skip discuss_only repos — they have no bare_repo_path
         try:
