@@ -1,0 +1,29 @@
+name: Deploy to VPS
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: root
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            cd /root/github/claude-bot
+            git fetch origin main
+            git reset --hard origin/main
+            chmod -R o+rX /root/github/claude-bot/
+            systemctl restart claude-scheduler claude-worker@1
+            sleep 3
+            systemctl is-active claude-scheduler claude-worker@1
+            echo "Deploy complete: $(git log --oneline -1)"
