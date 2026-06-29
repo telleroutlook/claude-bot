@@ -798,7 +798,7 @@ def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: s
     diff = git(["diff", "--cached", "--stat"], cwd=worktree_path)
     if not diff.strip():
         raise RuntimeError("No changes staged — nothing to commit")
-    git(["commit", "-m", f"fix: {title} (#{issue_number})"], cwd=worktree_path)
+    git(["commit", "-m", f"fix: {title} (#{issue_number})\n\nCloses #{issue_number}"], cwd=worktree_path)
 
     result = subprocess.run(
         ["git", "push", "-u", "origin", branch, "--force"],
