@@ -185,6 +185,18 @@ check_db_health
 # Queue deadlock check
 check_queue_health
 
+# Extended watchdog (issue #7): auto-file self-fix issues for stuck jobs and
+# re-queue blocked jobs once the fixing PR merges. Runs in Python for testability.
+run_self_fix_watchdog() {
+    if ! command -v python3 &>/dev/null; then return; fi
+    if [ ! -f "/srv/claude-bot/watchdog.py" ]; then return; fi
+    echo "$(date -u) self-fix watchdog cycle start" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+    PYTHONPATH=/srv/claude-bot DB_PATH="$DB_PATH" python3 /srv/claude-bot/watchdog.py \
+        >> "$WATCHDOG_STATE_DIR/watchdog.log" 2>&1 || \
+        echo "$(date -u) WARNING: self-fix watchdog exited non-zero" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+}
+run_self_fix_watchdog
+
 # Daily token report (only once per day)
 REPORT_FLAG="$WATCHDOG_STATE_DIR/token-report-$(date +%Y-%m-%d).done"
 if [ ! -f "$REPORT_FLAG" ]; then
