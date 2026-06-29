@@ -429,7 +429,13 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     job_start_time = time.time()
 
     repo_cfg = repo_config_for_job(repo)
-    test_cmds = repo_cfg["test_cmds"]
+
+    # Guard: discuss_only repos have no test_cmds or bare_repo_path — block immediately
+    if repo_cfg.get("mode", "full") == "discuss_only" or not repo_cfg.get("bare_repo_path"):
+        mark_blocked(conn, job_id, f"repo {repo} is discuss_only or missing bare_repo_path")
+        return
+
+    test_cmds = repo_cfg.get("test_cmds") or []
     test_cmd_str = " && ".join(test_cmds)
     bare_repo_path = repo_cfg["bare_repo_path"]
     worktree_root = repo_cfg["worktree_root"]
