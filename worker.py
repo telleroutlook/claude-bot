@@ -1974,19 +1974,35 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
         # Repo mode gate: skip discuss_only repos — they have no bare_repo_path
         try:
             repo_cfg = repo_config_for_job(row["repo"])
-            if repo_cfg.get("mode", "full") == "discuss_only":
-                log.warning("Skipping job %d — repo %s is discuss_only", row["id"], row["repo"])
+            mode = repo_cfg.get("mode", "full")
+            has_bare = bool(repo_cfg.get("bare_repo_path"))
+            if mode == "discuss_only" or not has_bare:
+                reason = "repo is discuss_only — no code execution allowed" if mode == "discuss_only" \
+                    else "repo has no bare_repo_path configured"
+                log.warning("Blocking job %d — %s (%s)", row["id"], row["repo"], reason)
                 conn.execute("""
                     UPDATE jobs SET state='blocked', stage='discuss_only_mode',
-                        last_error='repo is discuss_only — no code execution allowed',
+                        last_error=?,
                         lease_owner=NULL, lease_expires_at=NULL,
                         finished_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
                     WHERE id=?
-                """, (row["id"],))
+                """, (reason, row["id"]))
                 conn.commit()
                 return None
-        except Exception:
-            pass  # repo not registered — let execute_job handle it
+        except RuntimeError:
+            # repo not registered at all — block it immediately
+            log.warning("Blocking job %d — repo %s not registered", row["id"], row["repo"])
+            conn.execute("""
+                UPDATE jobs SET state='blocked', stage='repo_not_registered',
+                    last_error='repo not registered or disabled',
+                    lease_owner=NULL, lease_expires_at=NULL,
+                    finished_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+            """, (row["id"],))
+            conn.commit()
+            return None
+        except Exception as e:
+            log.debug("Repo config check failed for %s: %s", row["repo"], e)
 
         # Repo circuit breaker gate
         if repo_circuit_open(conn, row["repo"]):
