@@ -27,10 +27,11 @@ import yaml
 # ---------------------------------------------------------------------------
 
 try:
-    from notify import notify_merged, notify_failed
+    from notify import notify_merged, notify_failed, notify_crash_loop_abort
 except ImportError:
     def notify_merged(*a, **k): pass
     def notify_failed(*a, **k): pass
+    def notify_crash_loop_abort(*a, **k): pass
 
 # ---------------------------------------------------------------------------
 # Module imports from extracted packages
@@ -180,6 +181,10 @@ JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 
 TOKEN_ALERT_THRESHOLD = int(os.environ.get("TOKEN_ALERT_THRESHOLD", "80000"))
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))  # default 1 for stability
+
+# Crash loop cap: abort job after this many crashes within the window
+CRASH_LOOP_MAX = int(os.environ.get("CRASH_LOOP_MAX", "5"))
+CRASH_LOOP_WINDOW_SECS = int(os.environ.get("CRASH_LOOP_WINDOW_SECS", "60"))
 
 WORKER_ID = "1"  # overridden by CLI arg
 
@@ -1014,6 +1019,162 @@ def mark_max_retry(conn: sqlite3.Connection, job_id: int, stage: str, reason: st
 
 
 # ---------------------------------------------------------------------------
+# Crash loop detection
+# ---------------------------------------------------------------------------
+
+def _extract_failing_location(tb_text: str) -> str:
+    """Extract filename:line_number from the last relevant traceback line."""
+    # Look for the innermost frame that isn't worker.py internals
+    for line in reversed(tb_text.splitlines()):
+        line = line.strip()
+        # Match patterns like "  File \"worker.py\", line 1283, in execute_job"
+        m = re.search(r'File "(.+?)", line (\d+)', line)
+        if m:
+            fname = m.group(1)
+            # Skip internal frames that aren't useful for debugging
+            if fname.endswith("/worker.py") or fname == "worker.py":
+                continue
+            return f"{fname}:{m.group(2)}"
+    # Fallback: take the very last File reference
+    for line in reversed(tb_text.splitlines()):
+        m = re.search(r'File "(.+?)", line (\d+)', line.strip())
+        if m:
+            return f"{m.group(1)}:{m.group(2)}"
+    return "(unknown location)"
+
+
+def handle_crash_loop(conn: sqlite3.Connection, job_id: int,
+                      tb_text: str) -> bool:
+    """
+    Track crash loop for a job. Returns True if the job should be aborted
+    (crash_loop_count >= CRASH_LOOP_MAX within CRASH_LOOP_WINDOW_SECS).
+
+    On first crash in a window, logs the traceback with full context.
+    On abort, sends a single deduplicated alert and opens a GitHub issue.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    row = conn.execute(
+        "SELECT crash_loop_count, last_crash_at, updated_at FROM jobs WHERE id=?",
+        (job_id,),
+    ).fetchone()
+    if not row:
+        return False
+
+    crash_count = (row["crash_loop_count"] or 0) + 1
+    last_crash_at = row["last_crash_at"]
+
+    # Check if crashes are within the window
+    in_window = True
+    if last_crash_at:
+        try:
+            last_dt = datetime.strptime(last_crash_at, "%Y-%m-%d %H:%M:%S")
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if (now - last_dt).total_seconds() > CRASH_LOOP_WINDOW_SECS:
+                # Window expired — reset count
+                crash_count = 1
+                in_window = False
+        except (ValueError, TypeError):
+            pass
+
+    # Update crash tracking columns
+    conn.execute(
+        "UPDATE jobs SET crash_loop_count=?, last_crash_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (crash_count, now_iso, job_id),
+    )
+    conn.commit()
+
+    # Log the traceback with context ONCE per crash window (first crash only)
+    if crash_count == 1 or not in_window:
+        job_row = conn.execute(
+            "SELECT repo, issue_number, stage FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        failing_loc = _extract_failing_location(tb_text)
+        log.error(
+            "CRASH LOOP DETECTED — job_id=%d repo=%s issue_number=%d stage=%s "
+            "failing_code=%s\nTraceback:\n%s",
+            job_id,
+            job_row["repo"] if job_row else "?",
+            job_row["issue_number"] if job_row else "?",
+            job_row["stage"] if job_row else "?",
+            failing_loc,
+            tb_text,
+        )
+
+    # Check if we should abort
+    if crash_count >= CRASH_LOOP_MAX:
+        job_row = conn.execute(
+            "SELECT repo, issue_number, title FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if job_row:
+            repo = job_row["repo"]
+            issue_number = job_row["issue_number"]
+            title = job_row["title"]
+
+            # Mark job as crash-loop-aborted
+            conn.execute("""
+                UPDATE jobs SET state='max_retry_exceeded', stage='crash_loop_aborted',
+                    last_error=?, finished_at=CURRENT_TIMESTAMP,
+                    lease_owner=NULL, lease_expires_at=NULL,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+            """, (tb_text[:2000], job_id))
+            conn.commit()
+
+            failing_loc = _extract_failing_location(tb_text)
+            log.error(
+                "ABORTING crash loop for job %d (%s#%d) after %d crashes — failing_code=%s",
+                job_id, repo, issue_number, crash_count, failing_loc,
+            )
+
+            # Send single deduplicated alert
+            try:
+                notify_crash_loop_abort(job_id, repo, issue_number, title, crash_count, tb_text)
+            except Exception:
+                pass
+
+            # Post failure comment and open GitHub issue
+            try:
+                failing_loc = _extract_failing_location(tb_text)
+                comment_body = (
+                    f"🚨 **Job aborted — crash loop detected** ({crash_count} crashes within "
+                    f"{CRASH_LOOP_WINDOW_SECS}s)\n\n"
+                    f"**Failing code:** `{failing_loc}`\n\n"
+                    f"**Traceback:**\n```\n{tb_text[:1500]}\n```\n\n"
+                    f"Please investigate the root cause before re-adding the `claude` label."
+                )
+                gh(["issue", "comment", str(issue_number), "--repo", repo,
+                    "--body", comment_body], check=False)
+                gh(["issue", "edit", str(issue_number), "--repo", repo,
+                    "--remove-label", "claude"], check=False)
+                gh(["issue", "edit", str(issue_number), "--repo", repo,
+                    "--add-label", "claude-crash-loop-aborted"], check=False)
+            except Exception as e:
+                log.warning("Could not post crash loop abort comment: %s", e)
+
+            # Open a GitHub issue in the target repo with crash details
+            try:
+                issue_title = f"🚨 Crash loop: job {job_id} aborted ({repo}#{issue_number})"
+                issue_body = (
+                    f"Job {job_id} for {repo}#{issue_number} was automatically aborted after "
+                    f"{crash_count} unhandled exceptions within {CRASH_LOOP_WINDOW_SECS} seconds.\n\n"
+                    f"**Original issue:** {repo}#{issue_number} — {title}\n\n"
+                    f"**Failing code:** `{failing_loc}`\n\n"
+                    f"**Traceback:**\n```\n{tb_text[:2000]}\n```"
+                )
+                gh(["issue", "create", "--repo", repo, "--title", issue_title,
+                    "--body", issue_body,
+                    "--label", "bug,claude-crash-loop"], check=False)
+            except Exception as e:
+                log.warning("Could not create crash loop GitHub issue: %s", e)
+
+            return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Claim loop
 # ---------------------------------------------------------------------------
 
@@ -1281,9 +1442,12 @@ def worker_loop(worker_id: str):
             try:
                 execute_job(conn, job)
             except Exception:
+                tb = traceback.format_exc()
                 log.exception("Unhandled error in job %d", job["id"])
-                log.error("FULL TRACEBACK:\n%s", traceback.format_exc())
-                mark_failed(conn, job["id"], "unhandled exception")
+                log.error("FULL TRACEBACK:\n%s", tb)
+                aborted = handle_crash_loop(conn, job["id"], tb)
+                if not aborted:
+                    mark_failed(conn, job["id"], "unhandled exception")
             finally:
                 close_job_log()
                 _current_job_id = None   # clear after job completes
