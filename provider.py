@@ -80,7 +80,7 @@ def compute_pause_until(error_code: str | None, text: str, provider_retry_count:
             from datetime import timedelta
             t = datetime.fromisoformat(reset.replace("Z", "+00:00"))
             t += timedelta(minutes=2)
-            return t.strftime("%Y-%m-%dT%H:%M:%S")
+            return t.strftime("%Y-%m-%d %H:%M:%S")
         except Exception:
             pass
 
@@ -95,11 +95,11 @@ def compute_pause_until(error_code: str | None, text: str, provider_retry_count:
     else:
         base = min(120, 5 * (2 ** min(provider_retry_count, 5)))
         delta = timedelta(minutes=base)
-    return (now + delta).strftime("%Y-%m-%dT%H:%M:%S")
+    return (now + delta).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def provider_gate_allows_claim(conn: sqlite3.Connection, provider: str, model_tier: str) -> bool:
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
     account = conn.execute(
         "SELECT status, effective_concurrency, paused_until FROM provider_account_state WHERE provider=?",
@@ -236,7 +236,7 @@ def repo_circuit_open(conn: sqlite3.Connection, repo: str) -> bool:
     ).fetchone()
     if not row or not row["paused_until"]:
         return False
-    if row["paused_until"] > datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"):
+    if row["paused_until"] > datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"):
         return True
     # Expired — clear it
     conn.execute("UPDATE repo_circuit_breaker SET paused_until=NULL, consecutive_failures=0, updated_at=CURRENT_TIMESTAMP WHERE repo=?", (repo,))
@@ -258,7 +258,7 @@ def record_repo_failure(conn: sqlite3.Connection, repo: str, reason: str):
     conn.commit()
     row = conn.execute("SELECT consecutive_failures FROM repo_circuit_breaker WHERE repo=?", (repo,)).fetchone()
     if row and row["consecutive_failures"] >= REPO_CIRCUIT_BREAKER_THRESHOLD:
-        paused_until = (datetime.now(timezone.utc) + timedelta(hours=REPO_CIRCUIT_BREAKER_PAUSE_HOURS)).strftime("%Y-%m-%dT%H:%M:%S")
+        paused_until = (datetime.now(timezone.utc) + timedelta(hours=REPO_CIRCUIT_BREAKER_PAUSE_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
         conn.execute("""
             UPDATE repo_circuit_breaker SET paused_until=?, updated_at=CURRENT_TIMESTAMP WHERE repo=?
         """, (paused_until, repo))

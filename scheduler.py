@@ -694,7 +694,7 @@ def process_external_discussions(conn: sqlite3.Connection, new_external_ids: set
     - Existing issues: re-evaluate if new comments appeared or interval elapsed.
     """
     now_ts = time.time()
-    now_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now_ts))
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_ts))
 
     # Fetch all open external issues (not yet approved/rejected)
     rows = conn.execute("""
@@ -777,7 +777,7 @@ def process_external_discussions(conn: sqlite3.Connection, new_external_ids: set
         # --- Step 2: Check if re-evaluation is due ---
         last_checked = row["discussion_last_checked_at"]
         if last_checked:
-            last_ts = time.mktime(time.strptime(last_checked, "%Y-%m-%dT%H:%M:%S"))
+            last_ts = time.mktime(time.strptime(last_checked, "%Y-%m-%d %H:%M:%S"))
             if now_ts - last_ts < DISCUSSION_REEVAL_INTERVAL:
                 log.debug("Skipping re-eval for %s#%d (checked %dh ago)",
                           repo, issue_number, int((now_ts - last_ts) / 3600))
@@ -1047,7 +1047,7 @@ def provider_is_rate_limited(conn: sqlite3.Connection) -> bool:
         return False
     if row["status"] in ("rate_limited", "quota_exhausted"):
         if row["paused_until"]:
-            now_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+            now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
             if row["paused_until"] > now_str:
                 return True
     return False
