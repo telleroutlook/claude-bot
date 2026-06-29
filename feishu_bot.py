@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
 """
-feishu_bot.py — Feishu interactive bot server.
+feishu_bot.py — Feishu interactive bot server (card.action.trigger v2).
 
-Listens on port 8767 for:
-1. Feishu event verification (GET /feishu-event)
-2. Card button callbacks (POST /feishu-event)
-
-When user clicks "立即实现" on a patrol suggestion card:
-- Creates a GitHub issue with claude label
-- Replies to the card confirming the action
+Uses Feishu Card JSON 2.0 format which is required for card.action.trigger callbacks.
 """
 
 import hashlib
@@ -30,27 +24,8 @@ log = logging.getLogger("feishu_bot")
 
 FEISHU_APP_ID = os.environ.get("FEISHU_APP_ID", "")
 FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
-FEISHU_VERIFICATION_TOKEN = os.environ.get("FEISHU_VERIFICATION_TOKEN", "")
-FEISHU_ENCRYPT_KEY = os.environ.get("FEISHU_ENCRYPT_KEY", "")
 GH_TOKEN = os.environ.get("GH_TOKEN", "")
 PORT = int(os.environ.get("FEISHU_BOT_PORT", "8767"))
-
-# Repo alias → full repo name
-REPO_ALIASES = {
-    "ati": "WasmAgent/agent-trust-infra",
-    "agent-trust-infra": "WasmAgent/agent-trust-infra",
-    "was": "WasmAgent/wasmagent",
-    "wasmagent": "WasmAgent/wasmagent",
-    "gh": "WasmAgent/.github",
-    ".github": "WasmAgent/.github",
-    "js": "WasmAgent/wasmagent-js",
-    "wasmagent-js": "WasmAgent/wasmagent-js",
-    "bs": "WasmAgent/bscode",
-    "bscode": "WasmAgent/bscode",
-    "tp": "WasmAgent/trace-pipeline",
-    "trace-pipeline": "WasmAgent/trace-pipeline",
-    "sandbox": "telleroutlook/claude-bot-sandbox",
-}
 
 _tenant_token: str = ""
 _token_expires: float = 0.0
@@ -81,92 +56,23 @@ def get_tenant_token() -> str:
         return ""
 
 
-def feishu_api(path: str, payload: dict) -> dict:
-    """Call Feishu open API."""
-    token = get_tenant_token()
-    data = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        f"https://open.feishu.cn/open-apis/{path}",
-        data=data,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
-    except Exception as e:
-        log.error("Feishu API %s failed: %s", path, e)
-        return {}
-
-
-def update_card(token: str, title: str, content: str, color: str = "blue"):
-    """Update an interactive card via action token."""
-    feishu_api("interactive/v1/card/update", {
-        "token": token,
-        "card": build_card(title, content, color, buttons=[]),
-    })
-
-
-def build_card(title: str, content: str, color: str = "blue",
-               buttons: list | None = None, action_meta: dict | None = None) -> dict:
-    """Build a Feishu interactive card JSON."""
-    elements = [
-        {
-            "tag": "div",
-            "text": {"tag": "lark_md", "content": content},
-        }
-    ]
-    if buttons:
-        actions = []
-        for btn in buttons:
-            action = {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": btn["label"]},
-                "type": btn.get("type", "primary"),
-                "value": btn.get("value", {}),
-            }
-            actions.append(action)
-        elements.append({"tag": "action", "actions": actions})
-
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "title": {"tag": "plain_text", "content": title},
-            "template": color,
-        },
-        "elements": elements,
-    }
-
-
 def gh(args: list[str]) -> tuple[bool, str]:
-    """Run gh CLI. Returns (success, output)."""
     env = os.environ.copy()
     if GH_TOKEN:
         env["GH_TOKEN"] = GH_TOKEN
     try:
         result = subprocess.run(
-            ["gh"] + args,
-            capture_output=True, text=True, timeout=30, env=env,
+            ["gh"] + args, capture_output=True, text=True, timeout=30, env=env,
         )
         return result.returncode == 0, (result.stdout + result.stderr).strip()
     except Exception as e:
         return False, str(e)
 
 
-def create_issue_and_queue(repo: str, title: str, body: str) -> tuple[bool, str]:
-    """Create a GitHub issue with claude label and return (success, url)."""
-    ok, out = gh([
-        "issue", "create",
-        "--repo", repo,
-        "--title", title,
-        "--label", "claude",
-        "--body", body,
-    ])
+def create_issue(repo: str, title: str, body: str) -> tuple[bool, str]:
+    ok, out = gh(["issue", "create", "--repo", repo,
+                  "--title", title, "--label", "claude", "--body", body])
     if ok:
-        # Extract URL from output
         for line in out.splitlines():
             if "github.com" in line:
                 return True, line.strip()
@@ -174,47 +80,162 @@ def create_issue_and_queue(repo: str, title: str, body: str) -> tuple[bool, str]
     return False, out
 
 
-def handle_card_action(action_value: dict, action_token: str):
-    """Handle button click from an interactive card."""
+def build_patrol_card_v2(repo: str, title: str, body: str, priority: int, repo_full: str = "") -> dict:
+    """Build Feishu Card JSON 2.0 format with callback buttons using column_set."""
+    color = "red" if priority <= 15 else "orange" if priority <= 30 else "blue"
+    target_repo = repo_full or repo
+
+    return {
+        "schema": "2.0",
+        "config": {
+            "wide_screen_mode": True,
+            "update_multi": True,
+            "enable_forward_interaction": True,
+        },
+        "header": {
+            "title": {"tag": "plain_text", "content": f"💡 Patrol 建议 — {repo}"},
+            "template": color,
+        },
+        "body": {
+            "direction": "vertical",
+            "elements": [
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": f"**{title}**\n\n{body[:400]}",
+                    },
+                },
+                {
+                    "tag": "column_set",
+                    "flex_mode": "stretch",
+                    "background_style": "default",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "auto",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": "🚀 立即实现"},
+                                    "type": "primary",
+                                    "behaviors": [
+                                        {
+                                            "type": "callback",
+                                            "value": {
+                                                "action": "implement",
+                                                "repo": target_repo,
+                                                "title": title,
+                                                "body": body,
+                                            },
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "column",
+                            "width": "auto",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": "⏭ 跳过"},
+                                    "type": "default",
+                                    "behaviors": [
+                                        {
+                                            "type": "callback",
+                                            "value": {"action": "dismiss"},
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+    }
+
+
+def make_updated_card_v2(title: str, content: str, color: str) -> dict:
+    """Card JSON 2.0 to replace the original after button click."""
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": color,
+        },
+        "body": {
+            "direction": "vertical",
+            "elements": [
+                {
+                    "tag": "div",
+                    "text": {"tag": "lark_md", "content": content},
+                }
+            ],
+        },
+    }
+
+
+def handle_card_action(event: dict) -> dict:
+    """Process button click. Returns Feishu callback response dict."""
+    action_value = event.get("action", {}).get("value", {})
+    token = event.get("token", "")
     action = action_value.get("action", "")
 
     if action == "implement":
-        repo_full = action_value.get("repo", "")
+        repo = action_value.get("repo", "")
         title = action_value.get("title", "")
         body = action_value.get("body", "")
 
-        if not repo_full or not title:
-            update_card(action_token, "❌ 操作失败", "缺少必要参数", "red")
-            return
+        if not repo or not title:
+            return {
+                "toast": {"type": "error", "content": "缺少必要参数"},
+            }
 
-        log.info("Creating issue: %s — %s", repo_full, title)
-        ok, url = create_issue_and_queue(repo_full, title, body)
+        log.info("Creating issue: %s — %s", repo, title)
+        ok, url = create_issue(repo, title, body)
+
         if ok:
-            update_card(
-                action_token,
-                "✅ 已加入开发队列",
-                f"**{repo_full}**\n{title}\n\n[查看 Issue]({url})",
-                "green",
-            )
             log.info("Issue created: %s", url)
+            return {
+                "toast": {
+                    "type": "success",
+                    "i18n": {"zh_cn": "✅ 已加入开发队列", "en_us": "Added to dev queue"},
+                },
+                "card": {
+                    "type": "raw",
+                    "data": make_updated_card_v2(
+                        "✅ 已加入开发队列",
+                        f"**{repo}**\n{title}\n\n[查看 Issue]({url})",
+                        "green",
+                    ),
+                },
+            }
         else:
-            update_card(
-                action_token,
-                "❌ 创建 Issue 失败",
-                f"```\n{url[:300]}\n```",
-                "red",
-            )
+            log.error("Issue creation failed: %s", url[:200])
+            return {
+                "toast": {"type": "error", "content": f"创建失败: {url[:100]}"},
+            }
 
     elif action == "dismiss":
-        update_card(action_token, "⏭ 已跳过", "本条建议已忽略", "grey")
+        return {
+            "toast": {"type": "info", "content": "已跳过"},
+            "card": {
+                "type": "raw",
+                "data": make_updated_card_v2("⏭ 已跳过", "本条建议已忽略", "grey"),
+            },
+        }
 
-    else:
-        log.warning("Unknown action: %s", action)
+    return {"toast": {"type": "info", "content": "Unknown action"}}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        pass  # suppress access logs
+        pass
 
     def do_GET(self):
         self.send_response(200)
@@ -224,6 +245,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
+        log.debug("POST body: %s", body[:500].decode(errors="replace"))
 
         try:
             data = json.loads(body)
@@ -232,107 +254,99 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        # Feishu URL verification challenge
+        # URL verification challenge
         if data.get("type") == "url_verification":
             challenge = data.get("challenge", "")
+            log.info("URL verification challenge received")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"challenge": challenge}).encode())
             return
 
-        # Card action callback
-        if "action" in data and "token" in data:
-            action_value = data.get("action", {}).get("value", {})
-            action_token = data.get("token", "")
+        # Card callback v2: schema=2.0, header.event_type=card.action.trigger
+        schema = data.get("schema", "")
+        header = data.get("header", {})
+        event_type = header.get("event_type", "")
+
+        if schema == "2.0" and event_type == "card.action.trigger":
+            event = data.get("event", {})
+            log.info("Card action trigger v2: action=%s",
+                     event.get("action", {}).get("value", {}).get("action", "?"))
+            response = handle_card_action(event)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"code":0}')
-            # Handle asynchronously (don't block response)
-            try:
-                handle_card_action(action_value, action_token)
-            except Exception as e:
-                log.exception("Card action handler error: %s", e)
+            self.wfile.write(json.dumps(response).encode())
             return
 
+        # Legacy card callback v1: has "token" and "action" at top level
+        if "action" in data and "open_id" in data:
+            action_value = data.get("action", {}).get("value", {})
+            token = data.get("token", "")
+            log.info("Card action legacy v1: action=%s", action_value.get("action", "?"))
+            # Build a fake event dict compatible with handle_card_action
+            fake_event = {"action": {"value": action_value}, "token": token}
+            response = handle_card_action(fake_event)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(response).encode())
+            return
+
+        log.debug("Unhandled POST: keys=%s", list(data.keys()))
         self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(b'{"code":0}')
 
 
 def send_patrol_card(repo: str, repo_full: str, suggestions: list[dict]):
-    """
-    Called by patrol.py to send a card with implement/dismiss buttons.
-    Each suggestion: {"title": str, "body": str, "priority": int}
-    """
-    if not FEISHU_WEBHOOK_URL:
+    """Send patrol suggestion cards via Bot API (supports card interaction callbacks)."""
+    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    if not chat_id:
+        log.warning("FEISHU_CHAT_ID not set — cannot send interactive patrol cards")
         return
 
-    FEISHU_WEBHOOK_URL_val = os.environ.get("FEISHU_WEBHOOK_URL", "")
-    if not FEISHU_WEBHOOK_URL_val:
+    token = get_tenant_token()
+    if not token:
+        log.warning("No tenant token — skipping patrol cards")
         return
-
-    from notify import _feishu_sign, FEISHU_SIGN_KEY
 
     for s in suggestions[:3]:
         title = s.get("title", "")
-        body = s.get("body", "")
+        body_text = s.get("body", "")
         priority = s.get("priority", 60)
 
-        color_map = {"critical": "red", "high": "orange", "medium": "blue", "low": "grey"}
-        color = "blue"
-        if priority <= 15:
-            color = "red"
-        elif priority <= 30:
-            color = "orange"
+        card = build_patrol_card_v2(repo, title, body_text, priority, repo_full=repo_full)
 
-        card = build_card(
-            title=f"💡 Patrol 建议 — {repo}",
-            content=f"**{title}**\n\n{body[:400]}",
-            color=color,
-            buttons=[
-                {
-                    "label": "🚀 立即实现",
-                    "type": "primary",
-                    "value": {
-                        "action": "implement",
-                        "repo": repo_full,
-                        "title": title,
-                        "body": body,
-                    },
-                },
-                {
-                    "label": "⏭ 跳过",
-                    "type": "default",
-                    "value": {"action": "dismiss"},
-                },
-            ],
-        )
-
-        ts = int(time.time())
-        payload: dict = {"msg_type": "interactive", "card": card}
-        if FEISHU_SIGN_KEY:
-            payload["timestamp"] = str(ts)
-            payload["sign"] = _feishu_sign(ts, FEISHU_SIGN_KEY)
+        payload = json.dumps({
+            "receive_id": chat_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False),
+        }, ensure_ascii=False).encode("utf-8")
 
         try:
-            data = json.dumps(payload).encode()
             req = urllib.request.Request(
-                FEISHU_WEBHOOK_URL_val, data=data,
-                headers={"Content-Type": "application/json"},
+                "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+                data=payload,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Authorization": f"Bearer {token}",
+                },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10):
-                pass
-            log.info("Sent patrol card: %s", title[:60])
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                result = json.loads(resp.read())
+                if result.get("code", 0) != 0:
+                    log.warning("Feishu Bot API error: %s", result)
+                else:
+                    log.info("Sent patrol card via Bot API: %s", title[:60])
         except Exception as e:
-            log.warning("Failed to send patrol card: %s", e)
+            log.warning("Failed to send patrol card via Bot API: %s", e)
 
 
 if __name__ == "__main__":
-    if not FEISHU_APP_ID:
-        log.warning("FEISHU_APP_ID not set — card interactions will not work")
-    log.info("Feishu bot server on :%d", PORT)
+    log.info("Feishu bot server on :%d (card JSON 2.0)", PORT)
     with http.server.HTTPServer(("0.0.0.0", PORT), Handler) as httpd:
         httpd.serve_forever()
