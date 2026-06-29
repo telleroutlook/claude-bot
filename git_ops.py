@@ -168,8 +168,19 @@ def recover_worktree(worktree_path: str, branch: str, base_branch: str):
     ).returncode == 0
 
     if remote_exists:
-        git(["checkout", branch], cwd=worktree_path)
-        git(["reset", "--hard", f"origin/{branch}"], cwd=worktree_path)
+        git(["checkout", branch], cwd=worktree_path, check=False)
+        # Use check=False — if remote ref is ambiguous/missing, fall back gracefully
+        result = subprocess.run(
+            ["git", "reset", "--hard", f"origin/{branch}"],
+            capture_output=True, text=True, cwd=worktree_path,
+        )
+        if result.returncode != 0:
+            log.warning("recover_worktree: reset --hard failed (%s) — falling back to base branch",
+                        result.stderr.strip()[:200])
+            # Fall back: reset to base branch HEAD so job can retry cleanly
+            git(["fetch", "origin", base_branch], cwd=worktree_path, check=False)
+            git(["reset", "--hard", f"origin/{base_branch}"], cwd=worktree_path, check=False)
+            log.info("Fell back to origin/%s — job will re-implement from scratch", base_branch)
     else:
         # Branch exists locally but not yet pushed — just ensure we're on it
         git(["checkout", branch], cwd=worktree_path, check=False)
