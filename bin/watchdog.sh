@@ -7,7 +7,7 @@ set -euo pipefail
 SERVICES=("claude-scheduler" "claude-worker@1")
 DB_PATH="${DB_PATH:-/srv/claude-bot/db.sqlite3}"
 GH_TOKEN="${GH_TOKEN:-}"
-ALERT_REPO="${ALERT_REPO:-WasmAgent/open-agent-audit}"
+ALERT_REPO="${ALERT_REPO:-telleroutlook/claude-bot}"
 MAX_RESTART_ATTEMPTS=3
 WATCHDOG_STATE_DIR="/srv/claude-bot/watchdog"
 mkdir -p "$WATCHDOG_STATE_DIR"
@@ -47,7 +47,7 @@ systemctl restart $service
 resolve_github_alert() {
     local service="$1"
     local state_file="$WATCHDOG_STATE_DIR/${service//\//_}.alerted"
-    [ -f "$state_file" ] && rm -f "$state_file"
+    [ -f "$state_file" ] && rm -f "$state_file" || true
 }
 
 check_db_health() {
@@ -205,70 +205,6 @@ SELECT
     touch "$REPORT_FLAG"
     # Clean old report flags (keep 7 days)
     find "$WATCHDOG_STATE_DIR" -name "token-report-*.done" -mtime +7 -delete 2>/dev/null || true
-fi
-
-# Soft daily token budget check
-DAILY_TOKEN_SOFT_LIMIT="${DAILY_TOKEN_SOFT_LIMIT:-300000}"
-if command -v sqlite3 &>/dev/null && [ -f "$DB_PATH" ]; then
-    TOKENS_TODAY=$(sqlite3 "$DB_PATH" "
-        SELECT COALESCE(SUM(token_input+token_output),0) FROM jobs
-        WHERE DATE(finished_at)=DATE('now');" 2>/dev/null || echo "0")
-    if [ "$TOKENS_TODAY" -gt "$DAILY_TOKEN_SOFT_LIMIT" ]; then
-        TOKEN_WARN_FLAG="$WATCHDOG_STATE_DIR/token-warn-$(date +%Y-%m-%d).flag"
-        if [ ! -f "$TOKEN_WARN_FLAG" ]; then
-            touch "$TOKEN_WARN_FLAG"
-            echo "$(date -u) TOKEN WARNING: today=${TOKENS_TODAY} > limit=${DAILY_TOKEN_SOFT_LIMIT}" >> "$WATCHDOG_STATE_DIR/watchdog.log"
-            if [ -n "${FEISHU_WEBHOOK_URL:-}" ]; then
-                python3 - <<PYEOF 2>/dev/null || true
-import os, sys
-sys.path.insert(0, '/srv/claude-bot')
-os.environ.setdefault('FEISHU_WEBHOOK_URL', '$FEISHU_WEBHOOK_URL')
-os.environ.setdefault('FEISHU_SIGN_KEY', '${FEISHU_SIGN_KEY:-}')
-try:
-    from notify import notify
-    notify("今日 Token 消耗 **${TOKENS_TODAY}**，超过软限制 ${DAILY_TOKEN_SOFT_LIMIT}。\n\n可通过 MAX_CONCURRENT_JOBS=1 降低并发，或检查是否有异常大的 job。", feishu_title="⚠️ 每日 Token 超限提醒", feishu_color="orange")
-except Exception as e:
-    print(e)
-PYEOF
-            fi
-        fi
-    fi
-fi
-
-# Daily summary Feishu notification (sent at 10 PM local time ± 30min window)
-HOUR=$(date +%H)
-SUMMARY_FLAG="$WATCHDOG_STATE_DIR/daily-summary-$(date +%Y-%m-%d).flag"
-if [ "$HOUR" -ge 22 ] && [ ! -f "$SUMMARY_FLAG" ] && [ -f "$DB_PATH" ]; then
-    touch "$SUMMARY_FLAG"
-    find "$WATCHDOG_STATE_DIR" -name "daily-summary-*.flag" -mtime +7 -delete 2>/dev/null || true
-    if [ -n "${FEISHU_WEBHOOK_URL:-}" ]; then
-        python3 - <<PYEOF 2>/dev/null || true
-import os, sys, sqlite3
-sys.path.insert(0, '/srv/claude-bot')
-os.environ.setdefault('FEISHU_WEBHOOK_URL', '$FEISHU_WEBHOOK_URL')
-os.environ.setdefault('FEISHU_SIGN_KEY', '${FEISHU_SIGN_KEY:-}')
-try:
-    conn = sqlite3.connect('$DB_PATH', timeout=5)
-    merged_today = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='merged' AND DATE(finished_at)=DATE('now')").fetchone()[0]
-    total_merged = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='merged'").fetchone()[0]
-    pending = conn.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0]
-    tokens_today = conn.execute("SELECT COALESCE(SUM(token_input+token_output),0) FROM jobs WHERE DATE(finished_at)=DATE('now')").fetchone()[0]
-    avg_tokens = conn.execute("SELECT COALESCE(AVG(token_input+token_output),0) FROM jobs WHERE state='merged' AND token_input>0").fetchone()[0]
-    avg_retries = conn.execute("SELECT COALESCE(AVG(retry_count),0) FROM jobs WHERE state='merged'").fetchone()[0]
-    conn.close()
-    from notify import notify
-    notify(
-        f"**今日进度：** 合并 {merged_today} 个 / 累计 {total_merged} 个\n"
-        f"**明日队列：** {pending} 个待执行\n"
-        f"**平均消耗：** {int(avg_tokens):,} tokens/任务 | 平均重试 {avg_retries:.1f} 次\n"
-        f"**Token 消耗：** {tokens_today:,}",
-        feishu_title="📊 每日开发汇总",
-        feishu_color="blue"
-    )
-except Exception as e:
-    print(e)
-PYEOF
-    fi
 fi
 
 # Append daily metrics to metrics.jsonl (Fix 7: historical metrics)
