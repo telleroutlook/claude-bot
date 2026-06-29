@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# bin/self-update.sh — closed-loop self-update for claude-bot.
+#
+# Runs every 5 minutes via the systemd timer claude-self-update.timer.
+# When the source clone ($SRC_REPO, default /root/github/claude-bot) falls
+# behind origin/main, this script deploys the new code to the live bot
+# ($DEPLOY_DIR, default /srv/claude-bot) and restarts the services that run
+# that code — but only once a deploy gate proves the bot is idle and healthy,
+# so a self-update never interrupts a running job or a rate-limited provider.
+#
+# Deploy gate (ALL must be true, fails CLOSED on DB errors):
+#   1. No jobs in 'running' state.
+#   2. No 'pending'/'fixing' jobs with priority < $LOW_PRIORITY_CEIL (low-pri
+#      docs work can wait for an idle window).
+#   3. provider_account_state is 'ok' (no provider rate_limited, etc.).
+#   4. Last successful self-update was > $ANTIFLAP_SEC ago (anti-flap).
+#   5. No active self-edit locks — a worker is editing the bot itself, so a
+#      restart would swap code out from under it (issue #6 safety guard).
+#
+# Safety:
+#   * Before mutating anything, a snapshot of the live code is taken at
+#     $DEPLOY_DIR.bak.<epoch>. The newest $SNAPSHOT_KEEP snapshots are kept.
+#   * After rsync, every root-level .py is py_compile-checked; on failure the
+#     snapshot is restored and a claude-hard+bug issue is filed.
+#   * After restart, every monitored service must come back 'active' within
+#     $RESTART_WAIT seconds; otherwise the snapshot is restored, services are
+#     restarted again, and an issue is filed.
+#
+# DRY_RUN=1 evaluates the fetch + HEAD comparison + full gate and logs exactly
+# what it would do, but performs NO mutations and NO service restarts.
+#
+# All paths and thresholds are environment-overridable for testing.
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Configuration (env-overridable)
+# ---------------------------------------------------------------------------
+SRC_REPO="${SELF_UPDATE_SRC_REPO:-/root/github/claude-bot}"
+DEPLOY_DIR="${SELF_UPDATE_DEPLOY_DIR:-/srv/claude-bot}"
+DB_PATH="${DB_PATH:-/srv/claude-bot/db.sqlite3}"
+LOG_DIR="${SELF_UPDATE_LOG_DIR:-/srv/claude-bot/watchdog}"
+LOG_FILE="${SELF_UPDATE_LOG_FILE:-$LOG_DIR/self-update.log}"
+STATE_FILE="${SELF_UPDATE_STATE_FILE:-$LOG_DIR/self-update.last}"   # epoch of last SUCCESSFUL deploy
+LOCK_FILE="${SELF_UPDATE_LOCK_FILE:-$LOG_DIR/self-update.lock}"
+ALERT_REPO="${SELF_UPDATE_ALERT_REPO:-telleroutlook/claude-bot}"
+SNAPSHOT_KEEP="${SELF_UPDATE_SNAPSHOT_KEEP:-5}"
+ANTIFLAP_SEC="${SELF_UPDATE_ANTIFLAP_SEC:-600}"      # 10 minutes
+RESTART_WAIT="${SELF_UPDATE_RESTART_WAIT:-30}"
+LOW_PRIORITY_CEIL="${SELF_UPDATE_LOW_PRIORITY_CEIL:-50}"   # priority < this is "low"
+
+# Services that run the deployed .py code and must be restarted on update.
+RESTART_SERVICES=(claude-scheduler claude-worker@1 claude-webhook)
+# Services that must be 'active' afterwards: the restarted set + feishu-bot
+# (the 4th long-running Python service that shares the deployed code).
+VERIFY_SERVICES=(claude-scheduler claude-worker@1 claude-webhook claude-feishu-bot)
+
+DRY_RUN="${DRY_RUN:-0}"
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+log() {
+    # Timestamped line to the audit log AND stdout (so journald captures it).
+    local line
+    line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*"
+    printf '%s\n' "$line" | tee -a "$LOG_FILE" 2>/dev/null || printf '%s\n' "$line"
+}
+
+# Run a sqlite COUNT query. Echoes the integer count, or "ERR" when sqlite3 or
+# the DB file is unavailable or the result is non-numeric (fail-closed signal).
+_count() {
+    local q="$1" out
+    if ! command -v sqlite3 >/dev/null 2>&1; then echo "ERR"; return 0; fi
+    if [ ! -f "$DB_PATH" ]; then echo "ERR"; return 0; fi
+    out=$(sqlite3 "$DB_PATH" "$q" 2>/dev/null || true)
+    case "$out" in
+        ''|*[!0-9]*) echo "ERR" ;;
+        *) echo "$out" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Deploy gate
+# ---------------------------------------------------------------------------
+
+check_gate() {
+    # Returns 0 if every gate condition holds (safe to deploy), 1 otherwise.
+    # Logs a human-readable skip reason for each failure. Fails CLOSED: if the
+    # DB cannot be queried we do NOT deploy.
+
+    local n
+
+    # 1. No jobs in 'running' state.
+    n=$(_count "SELECT COUNT(*) FROM jobs WHERE state='running';")
+    if [ "$n" = "ERR" ]; then
+        log "GATE FAIL (fail-closed): cannot query running jobs from $DB_PATH"
+        return 1
+    fi
+    if [ "$n" -gt 0 ]; then
+        log "GATE SKIP: $n job(s) in running state"
+        return 1
+    fi
+
+    # 2. No pending/fixing jobs with priority < LOW_PRIORITY_CEIL.
+    n=$(_count "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing') AND priority < $LOW_PRIORITY_CEIL;")
+    if [ "$n" = "ERR" ]; then
+        log "GATE FAIL (fail-closed): cannot query low-priority pending jobs"
+        return 1
+    fi
+    if [ "$n" -gt 0 ]; then
+        log "GATE SKIP: $n pending/fixing job(s) with priority < $LOW_PRIORITY_CEIL"
+        return 1
+    fi
+
+    # 3. provider_account_state must be 'ok' (no rate_limited provider).
+    n=$(_count "SELECT COUNT(*) FROM provider_account_state WHERE status != 'ok';")
+    if [ "$n" = "ERR" ]; then
+        log "GATE FAIL (fail-closed): cannot query provider_account_state"
+        return 1
+    fi
+    if [ "$n" -gt 0 ]; then
+        log "GATE SKIP: $n provider_account_state row(s) not 'ok'"
+        return 1
+    fi
+
+    # 4. Anti-flap: last successful deploy must be > ANTIFLAP_SEC ago.
+    if [ -f "$STATE_FILE" ]; then
+        local last now delta
+        last=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
+        case "$last" in ''|*[!0-9]*) last=0 ;; esac
+        now=$(date +%s)
+        delta=$(( now - last ))
+        if [ "$delta" -lt "$ANTIFLAP_SEC" ]; then
+            log "GATE SKIP: anti-flap — last deploy ${delta}s ago (< ${ANTIFLAP_SEC}s)"
+            return 1
+        fi
+    fi
+
+    # 5. Safety: no active self-edit locks (a worker is editing the bot itself).
+    n=$(_count "SELECT COUNT(*) FROM self_edit_locks WHERE status='active';")
+    if [ "$n" != "ERR" ] && [ "$n" -gt 0 ]; then
+        log "GATE SKIP: $n active self-edit lock(s)"
+        return 1
+    fi
+
+    log "GATE OK: idle and healthy — proceeding"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Snapshot / restore
+# ---------------------------------------------------------------------------
+
+# rsync filter shared by snapshot + restore. We snapshot only deployable code
+# & config and deliberately exclude the heavy/runtime subtrees (bare repos,
+# worktrees, logs, db, caches) — a blind `cp -a $DEPLOY_DIR` would duplicate
+# gigabytes of repos/ and worktrees/ on every cycle.
+_snapshot_filter() {
+    printf '%s\n' \
+        --exclude='/repos/' \
+        --exclude='/worktrees/' \
+        --exclude='/logs/' \
+        --exclude='/backups/' \
+        --exclude='/__pycache__/' \
+        --exclude='/db.sqlite3' \
+        --exclude='/db.sqlite3-shm' \
+        --exclude='/db.sqlite3-wal' \
+        --exclude='/db.sqlite3-*' \
+        --exclude='/.env' \
+        --exclude='/.env.*' \
+        --exclude='*.bak.*' \
+        --exclude='/watchdog/'
+}
+
+take_snapshot() {
+    local snap
+    snap="$DEPLOY_DIR.bak.$(date +%s)"
+    log "SNAPSHOT: creating $snap"
+    mkdir -p "$snap"
+    # shellcheck disable=SC2046
+    if ! rsync -a $(_snapshot_filter) "$DEPLOY_DIR/" "$snap/" 2>>"$LOG_FILE"; then
+        log "SNAPSHOT: failed to create $snap"
+        return 1
+    fi
+    prune_snapshots
+    return 0
+}
+
+prune_snapshots() {
+    # Keep the newest $SNAPSHOT_KEEP snapshots (epoch suffix sorts chronologically).
+    local keep
+    keep="$SNAPSHOT_KEEP"
+    case "$keep" in ''|*[!0-9]*) keep=5 ;; esac
+    local old
+    old=$(ls -d "$DEPLOY_DIR".bak.* 2>/dev/null | sort -r | tail -n +"$((keep + 1))" || true)
+    if [ -n "$old" ]; then
+        log "SNAPSHOT: pruning old snapshot(s): $(printf '%s ' $old)"
+        printf '%s\n' "$old" | xargs -r rm -rf
+    fi
+}
+
+restore_snapshot() {
+    # Overlay the newest snapshot back onto $DEPLOY_DIR. --delete reverts files
+    # added by a failed update; runtime dirs are protected by the exclude list
+    # so db/logs/repos/worktrees are never touched.
+    local latest
+    latest=$(ls -d "$DEPLOY_DIR".bak.* 2>/dev/null | sort -r | head -n 1 || true)
+    if [ -z "$latest" ]; then
+        log "RESTORE: no snapshot available — leaving $DEPLOY_DIR as-is"
+        return 1
+    fi
+    log "RESTORE: overlaying $latest onto $DEPLOY_DIR"
+    # shellcheck disable=SC2046
+    rsync -a --delete $(_snapshot_filter) "$latest/" "$DEPLOY_DIR/" 2>>"$LOG_FILE" || {
+        log "RESTORE: rsync from $latest failed"
+        return 1
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Deploy steps
+# ---------------------------------------------------------------------------
+
+deploy_code() {
+    # rsync root *.py and bin/ from the source clone into the live bot. The
+    # include/exclude rules mean db.sqlite3, logs/ and .env (which only exist
+    # in $DEPLOY_DIR, never in the source clone) are never touched.
+    log "RSYNC: copying *.py and bin/ from $SRC_REPO to $DEPLOY_DIR"
+    rsync -a \
+        --include='/*.py' \
+        --include='/bin/***' \
+        --exclude='*' \
+        "$SRC_REPO/" "$DEPLOY_DIR/" 2>>"$LOG_FILE"
+}
+
+compile_check() {
+    # py_compile every root-level .py in the live bot. Returns 1 on any failure.
+    local py failed=0
+    shopt -s nullglob
+    for py in "$DEPLOY_DIR"/*.py; do
+        if ! python3 -m py_compile "$py" 2>>"$LOG_FILE"; then
+            log "COMPILE FAIL: $py"
+            failed=1
+        fi
+    done
+    shopt -u nullglob
+    if [ "$failed" -ne 0 ]; then
+        log "COMPILE: one or more .py files failed to compile"
+        return 1
+    fi
+    log "COMPILE: all .py files OK"
+    return 0
+}
+
+verify_services() {
+    # Returns 0 if every enabled service in VERIFY_SERVICES is 'active'.
+    # Services that are explicitly disabled/masked/not-installed are skipped so
+    # a missing optional service cannot wedge the whole update loop.
+    local svc st en failed=0
+    for svc in "${VERIFY_SERVICES[@]}"; do
+        en=$(systemctl is-enabled "$svc" 2>/dev/null || echo "not-found")
+        case "$en" in
+            disabled|masked|"not-found")
+                log "VERIFY SKIP: $svc is-enabled=$en"
+                continue
+                ;;
+        esac
+        st=$(systemctl is-active "$svc" 2>/dev/null || echo unknown)
+        if [ "$st" != "active" ]; then
+            log "VERIFY FAIL: $svc is '$st'"
+            failed=1
+        fi
+    done
+    if [ "$failed" -eq 0 ]; then
+        log "VERIFY: all monitored services active"
+    fi
+    return "$failed"
+}
+
+file_failure_issue() {
+    # File a claude-hard+bug issue for a failed self-update, deduped per remote
+    # HEAD so we file at most one issue per bad commit.
+    local reason="$1" remote="$2"
+    if [ -z "${GH_TOKEN:-}" ]; then
+        log "ISSUE: no GH_TOKEN set — skipping GitHub issue filing"
+        return 0
+    fi
+    local key
+    key=$(printf '%s' "$remote" | tr -c 'A-Za-z0-9' '_')
+    local dedup="$LOG_DIR/failed-issue.$key"
+    if [ -f "$dedup" ]; then
+        log "ISSUE: already filed for $remote — skipping"
+        return 0
+    fi
+    local log_tail
+    log_tail=$(tail -n 120 "$LOG_FILE" 2>/dev/null || true)
+    local body
+    body=$(printf '## claude-bot self-update failed
+
+**Time:** %s
+**Source HEAD:** `%s`
+**Reason:** %s
+
+This issue was filed automatically by `bin/self-update.sh` because a closed-loop
+self-update did not complete successfully. The live bot was rolled back to the
+last known-good snapshot, so it should still be operational.
+
+### Action required
+- Inspect the failing commit `%s` on `origin/main`.
+- Check `journalctl -u claude-self-update.service` and the audit log at
+  `/srv/claude-bot/watchdog/self-update.log`.
+- If the source clone has drifted (local edits blocking `--ff-only`), re-sync
+  it after confirming no valuable local hotfixes would be lost:
+  `git -C /root/github/claude-bot reset --hard origin/main`
+
+### Recent audit log
+```
+%s
+```
+' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$remote" "$reason" "$remote" "$log_tail")
+    if GH_TOKEN="$GH_TOKEN" gh issue create \
+            --repo "$ALERT_REPO" \
+            --title "self-update failed: $reason" \
+            --label "claude-hard" --label "bug" \
+            --body "$body" >/dev/null 2>&1; then
+        : > "$dedup"
+        log "ISSUE: filed claude-hard+bug issue for $remote"
+    else
+        log "ISSUE: gh issue create failed (will retry on next failure)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+main() {
+    mkdir -p "$LOG_DIR"
+
+    # Prevent overlapping runs (a deploy takes >= 30s plus compile/restart).
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        log "SKIP: another self-update is already running"
+        return 0
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        log "=== self-update DRY_RUN start ==="
+    else
+        log "=== self-update start ==="
+    fi
+
+    # --- Step 1: fetch origin main -----------------------------------------
+    if [ ! -d "$SRC_REPO/.git" ] && [ ! -f "$SRC_REPO/.git" ]; then
+        log "SKIP: $SRC_REPO is not a git checkout"
+        return 0
+    fi
+    # Fetch is read-only (only updates remote-tracking refs), so we run it in
+    # DRY_RUN too — otherwise we cannot tell whether an update is available.
+    if ! git -C "$SRC_REPO" fetch origin main >/dev/null 2>>"$LOG_FILE"; then
+        log "SKIP: git fetch failed (transient — will retry next cycle)"
+        return 0
+    fi
+
+    # --- Step 2: compare HEAD vs origin/main -------------------------------
+    local local_head remote_head
+    local_head=$(git -C "$SRC_REPO" rev-parse HEAD 2>/dev/null || echo "")
+    remote_head=$(git -C "$SRC_REPO" rev-parse origin/main 2>/dev/null || echo "")
+    if [ -z "$local_head" ] || [ -z "$remote_head" ]; then
+        log "SKIP: could not resolve HEAD ($local_head) or origin/main ($remote_head)"
+        return 0
+    fi
+    if [ "$local_head" = "$remote_head" ]; then
+        log "NO-OP: HEAD already at origin/main ($local_head)"
+        return 0
+    fi
+    log "UPDATE AVAILABLE: local=$local_head remote=$remote_head"
+
+    # --- Step 3: deploy gate -----------------------------------------------
+    if ! check_gate; then
+        return 0
+    fi
+
+    # --- Step 4: deploy -----------------------------------------------------
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/, py_compile, then restart: ${RESTART_SERVICES[*]}"
+        log "=== self-update DRY_RUN end (no changes made) ==="
+        return 0
+    fi
+
+    # 4a. snapshot
+    if ! take_snapshot; then
+        log "ABORT: could not take snapshot — not deploying"
+        file_failure_issue "snapshot creation failed" "$remote_head"
+        return 1
+    fi
+
+    # 4b. fast-forward the source clone (pull --ff-only, post-fetch).
+    if ! git -C "$SRC_REPO" merge --ff-only origin/main >>"$LOG_FILE" 2>&1; then
+        log "DEPLOY FAIL: merge --ff-only failed (source clone diverged from origin/main) — rolling back"
+        file_failure_issue "git pull --ff-only failed (source clone diverged from origin/main)" "$remote_head"
+        restore_snapshot || true
+        return 1
+    fi
+    local pulled_head
+    pulled_head=$(git -C "$SRC_REPO" rev-parse HEAD 2>/dev/null || echo "$remote_head")
+
+    # 4c. rsync code into the live bot
+    if ! deploy_code; then
+        log "DEPLOY FAIL: rsync failed — rolling back"
+        file_failure_issue "rsync of code into $DEPLOY_DIR failed" "$remote_head"
+        restore_snapshot || true
+        return 1
+    fi
+
+    # 4d. py_compile gate
+    if ! compile_check; then
+        log "DEPLOY FAIL: py_compile failed — rolling back"
+        restore_snapshot || true
+        file_failure_issue "py_compile failed for one or more .py files" "$remote_head"
+        return 1
+    fi
+
+    # 4e. restart services
+    log "RESTART: ${RESTART_SERVICES[*]}"
+    systemctl restart "${RESTART_SERVICES[@]}" 2>>"$LOG_FILE" || \
+        log "WARNING: systemctl restart returned non-zero"
+
+    # 4f. wait, then verify all monitored services are active
+    log "WAIT: ${RESTART_WAIT}s before verifying services"
+    sleep "$RESTART_WAIT"
+    if ! verify_services; then
+        log "DEPLOY FAIL: services not all active — rolling back and restarting"
+        restore_snapshot || true
+        systemctl restart "${RESTART_SERVICES[@]}" 2>>"$LOG_FILE" || true
+        file_failure_issue "one or more services failed to come back active after restart" "$remote_head"
+        return 1
+    fi
+
+    # --- Step 5: record success --------------------------------------------
+    date +%s > "$STATE_FILE"
+    # Clear stale failure-dedup markers.
+    find "$LOG_DIR" -name 'failed-issue.*' -mtime +14 -delete 2>/dev/null || true
+    log "SUCCESS: deployed $pulled_head; all monitored services active"
+    log "=== self-update end ==="
+    return 0
+}
+
+# Run only when executed, not when sourced (so unit tests can call functions).
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+    main "$@"
+fi

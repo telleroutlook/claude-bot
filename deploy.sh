@@ -30,7 +30,8 @@ $SCP "$BOT_SRC/worker.py"    "$VPS:/srv/claude-bot/worker.py"
 # 3. Copy shell scripts and make executable
 $SCP "$BOT_SRC/bin/bash-guard.sh"           "$VPS:/srv/claude-bot/bin/bash-guard.sh"
 $SCP "$BOT_SRC/bin/post-ai-review-status.sh" "$VPS:/srv/claude-bot/bin/post-ai-review-status.sh"
-$SSH "$VPS" chmod +x /srv/claude-bot/bin/bash-guard.sh /srv/claude-bot/bin/post-ai-review-status.sh
+$SCP "$BOT_SRC/bin/self-update.sh"          "$VPS:/srv/claude-bot/bin/self-update.sh"
+$SSH "$VPS" chmod +x /srv/claude-bot/bin/bash-guard.sh /srv/claude-bot/bin/post-ai-review-status.sh /srv/claude-bot/bin/self-update.sh
 
 # 4. Copy config files
 $SCP "$BOT_SRC/repos.yml"      "$VPS:/srv/claude-bot/repos.yml"
@@ -57,6 +58,10 @@ $SCP "$REPO_ROOT/.claude/settings.json" "$VPS:/srv/claude-bot/claude-overlay/set
 # 7. Install systemd units
 $SCP "$BOT_SRC/systemd/claude-scheduler.service"  "$VPS:/etc/systemd/system/claude-scheduler.service"
 $SCP "$BOT_SRC/systemd/claude-worker@.service"     "$VPS:/etc/systemd/system/claude-worker@.service"
+# Closed-loop self-update (issue #3): pulls new code and restarts services
+# every 5 minutes once the bot is idle and healthy.
+$SCP "$BOT_SRC/systemd/claude-self-update.service" "$VPS:/etc/systemd/system/claude-self-update.service"
+$SCP "$BOT_SRC/systemd/claude-self-update.timer"   "$VPS:/etc/systemd/system/claude-self-update.timer"
 
 # 8. Install Python deps
 $SSH "$VPS" bash <<'REMOTE'
@@ -65,7 +70,17 @@ apt-get install -y python3-yaml 2>/dev/null || pip3 install pyyaml
 REMOTE
 
 # 9. Reload systemd (don't start yet — user must fill in tokens first)
-$SSH "$VPS" systemctl daemon-reload
+$SSH "$VPS" bash <<'REMOTE'
+set -e
+systemctl daemon-reload
+# Enable the closed-loop self-update timer. It is safe to start now: on a fresh
+# install the deploy gate fails closed (no db.sqlite3 yet), and on an existing
+# install it only acts when the bot is idle and healthy.
+systemctl enable claude-self-update.timer
+if [ -f /etc/claude-bot/claude-bot.env ]; then
+    systemctl start claude-self-update.timer
+fi
+REMOTE
 
 echo ""
 echo "==> Deploy complete."
@@ -80,6 +95,11 @@ echo "  4. Install Claude Code:"
 echo "       curl -fsSL https://claude.ai/install.sh | bash"
 echo "  5. Start services:"
 echo "       systemctl enable --now claude-scheduler claude-worker@1"
-echo "  6. Watch logs:"
+echo "  6. Clone the source mirror used for closed-loop self-updates:"
+echo "       git clone https://github.com/telleroutlook/claude-bot.git /root/github/claude-bot"
+echo "  7. Start the self-update timer (auto-deploys merged PRs within ~5 min):"
+echo "       systemctl enable --now claude-self-update.timer"
+echo "  8. Watch logs:"
 echo "       journalctl -fu claude-scheduler"
 echo "       journalctl -fu claude-worker@1"
+echo "       tail -f /srv/claude-bot/watchdog/self-update.log"
