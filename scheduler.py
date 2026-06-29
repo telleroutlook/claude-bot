@@ -1079,12 +1079,40 @@ def upsert_job(conn: sqlite3.Connection, repo: str, issue: dict,
     ).fetchone()
 
     if existing:
-        if existing["state"] in ("merged", "max_retry_exceeded", "provider_blocked", "blocked"):
-            log.debug("Skipping issue #%d in terminal state %s", number, existing["state"])
+        current_state = existing["state"]
+        # Allow re-triggering terminal states when user explicitly re-adds claude label
+        retriggerable = current_state in ("max_retry_exceeded", "blocked", "review_failed")
+        skip_terminal = current_state in ("merged", "provider_blocked")
+
+        if skip_terminal:
+            log.debug("Skipping issue #%d in terminal state %s", number, current_state)
             return None
-        # Any other existing state (pending, fixing, running, reviewing, merging,
-        # discussion, remote_ci_waiting, pr_created, remote_ci_failed, review_failed,
-        # rate_limit_paused, quota_exhausted) — just update metadata, do not re-insert
+
+        if retriggerable:
+            # User re-added claude label — reset to pending for another attempt
+            log.info("Re-triggering %s job for %s#%d (was %s)", model_tier, repo, number, current_state)
+            conn.execute("""
+                UPDATE jobs SET state='pending', stage='queued',
+                    retry_count=0, ci_retry_count=0, review_retry_count=0,
+                    worktree_path=NULL, branch=NULL, pr_number=NULL, pr_head_sha=NULL,
+                    reviewed_head_sha=NULL, last_error=NULL,
+                    lease_owner=NULL, lease_expires_at=NULL,
+                    title=?, body=?, labels_json=?,
+                    model_tier=?, review_tier=?, automerge=?,
+                    model_alias=?, effective_model=?,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE repo=? AND issue_number=?
+            """, (
+                title, body, json.dumps(sorted(labels)),
+                model_tier, review_tier, int(automerge),
+                model_alias, effective_model,
+                repo, number,
+            ))
+            conn.commit()
+            log.info("Re-queued job for %s#%d", repo, number)
+            return None  # Not a new insert, so return None (no scoring needed)
+
+        # Non-terminal, non-retriggerable: just update metadata
         conn.execute("""
             UPDATE jobs
             SET title=?, body=?, labels_json=?,
