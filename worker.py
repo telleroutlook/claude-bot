@@ -180,8 +180,6 @@ JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 
 TOKEN_ALERT_THRESHOLD = int(os.environ.get("TOKEN_ALERT_THRESHOLD", "80000"))
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))  # default 1 for stability
-MAX_CONCURRENT_AFTER_RATELIMIT = int(os.environ.get("MAX_CONCURRENT_AFTER_RATELIMIT", "1"))
-RATELIMIT_CONCURRENCY_COOLDOWN = int(os.environ.get("RATELIMIT_CONCURRENCY_COOLDOWN", "1800"))  # 30 min
 
 WORKER_ID = "1"  # overridden by CLI arg
 
@@ -228,6 +226,10 @@ def _estimate_issue_complexity(title: str, body: str) -> str:
     """Estimate issue complexity to set appropriate max_turns. Returns 'low'/'normal'/'high'."""
     title_lower = title.lower()
     body_len = len(body or "")
+
+    # Very short test/demo issues — likely manual tests or prototypes
+    if any(w in title_lower for w in ("test:", "demo:")) and body_len < 50:
+        return "minimal"
 
     # Low complexity signals
     if any(w in title_lower for w in ("test:", "docs:", "readme", "comment", "typo", "rename")):
@@ -551,7 +553,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     )
 
     complexity = _estimate_issue_complexity(title, body)
-    if complexity == "low":
+    if complexity == "minimal":
+        max_turns = 10
+        log.info("Minimal complexity (very short test/demo) — limiting to %d turns", max_turns)
+    elif complexity == "low":
         max_turns = 15  # was 30
         log.info("Low-complexity issue detected — limiting to %d turns", max_turns)
     elif model_tier == "hard":
@@ -1078,21 +1083,12 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
             log.debug("Provider gate blocked claim for model_tier=%s", row["model_tier"])
             return None
 
-        # Global concurrency gate — dynamic: normal=2, after rate limit=1 for cooldown period
-        recent_rate_limit = conn.execute("""
-            SELECT MAX(updated_at) FROM jobs
-            WHERE state='rate_limit_paused'
-              AND updated_at > datetime('now', ? || ' seconds')
-        """, (f"-{RATELIMIT_CONCURRENCY_COOLDOWN}",)).fetchone()[0]
-        effective_concurrency = MAX_CONCURRENT_AFTER_RATELIMIT if recent_rate_limit else MAX_CONCURRENT_JOBS
-
+        # Simple concurrency gate
         running_count = conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE state IN ('running','reviewing','merging')"
         ).fetchone()[0]
-        if running_count >= effective_concurrency:
-            log.debug("Concurrency limit reached (%d/%d%s) — queuing",
-                      running_count, effective_concurrency,
-                      " [rate-limit cooldown]" if recent_rate_limit else "")
+        if running_count >= MAX_CONCURRENT_JOBS:
+            log.debug("Concurrency limit reached (%d/%d) — queuing", running_count, MAX_CONCURRENT_JOBS)
             return None
 
         # Per-repo concurrency: same repo jobs run sequentially to avoid conflict

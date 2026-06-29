@@ -522,7 +522,7 @@ For general questions about the queue or progress, answer from the context above
 
 After gathering any needed information, respond with ONLY valid JSON:
 {{
-  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "cancel_job" | "requeue_job" | "list_dismissed" | "query_history" | "unknown",
+  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "cancel_job" | "requeue_job" | "requeue_all_failed" | "list_dismissed" | "query_history" | "unknown",
   "repo": "<full repo name, only for create_issue>",
   "title": "<English issue title with fix:/feat:/docs: prefix, only for create_issue>",
   "body": "<English acceptance criteria, only for create_issue>",
@@ -838,6 +838,58 @@ def _requeue_job(issue_number: int) -> str:
         return f"❌ 重新排队失败：{e}"
 
 
+def _requeue_all_failed() -> str:
+    """Re-queue all max_retry_exceeded jobs (excluding permanently excluded ones)."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.row_factory = sqlite3.Row
+
+        # Find jobs that can be retried
+        failed = conn.execute("""
+            SELECT id, repo, issue_number, substr(title,1,50) as title
+            FROM jobs
+            WHERE state='max_retry_exceeded'
+              AND stage NOT IN ('permanently_excluded','discuss_only_mode','repo_not_registered')
+            ORDER BY priority ASC
+        """).fetchall()
+
+        if not failed:
+            conn.close()
+            return "✅ 没有需要重试的失败任务。"
+
+        # Reset them to pending
+        ids = [r["id"] for r in failed]
+        placeholders = ",".join("?" * len(ids))
+        conn.execute(f"""
+            UPDATE jobs SET state='pending', stage='queued',
+                retry_count=0, ci_retry_count=0, review_retry_count=0,
+                worktree_path=NULL, branch=NULL, pr_number=NULL, pr_head_sha=NULL,
+                lease_owner=NULL, lease_expires_at=NULL, last_error=NULL,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id IN ({placeholders})
+        """, ids)
+        conn.commit()
+
+        # Re-add claude label on GitHub
+        env = {**__import__('os').environ}
+        requeued = []
+        for r in failed:
+            result = subprocess.run(
+                ["gh", "issue", "edit", str(r["issue_number"]),
+                 "--repo", r["repo"], "--add-label", "claude"],
+                capture_output=True, env=env,
+            )
+            status = "✅" if result.returncode == 0 else "⚠️"
+            requeued.append(f"  {status} {r['repo'].split('/')[-1]}#{r['issue_number']}: {r['title']}")
+
+        conn.close()
+        lines = [f"🔄 已重新加入队列 {len(failed)} 个任务："]
+        lines.extend(requeued)
+        return "\n".join(lines)
+    except Exception as e:
+        return f"❌ 重试失败：{e}"
+
+
 def _list_dismissed_suggestions() -> str:
     try:
         conn = sqlite3.connect(DB_PATH, timeout=5)
@@ -914,6 +966,10 @@ def handle_message(event: dict, message_id: str):
         return
 
     log.info("Processing message from %s: %r", sender, raw_text[:80])
+
+    # Check if this is a numbered reply to a pending patrol suggestion (no AI needed)
+    if _handle_patrol_reply(raw_text, chat_id, message_id):
+        return
 
     # Always use AI with tool-calling — AI decides whether to query DB for specific issues
 
@@ -1010,6 +1066,10 @@ def handle_message(event: dict, message_id: str):
             return
         issue_number = int(m.group(1))
         result = _requeue_job(issue_number)
+        reply_message(message_id, result)
+
+    elif intent == "requeue_all_failed":
+        result = _requeue_all_failed()
         reply_message(message_id, result)
 
     elif intent == "list_dismissed":
@@ -1148,52 +1208,91 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'{"code":0}')
 
 
+# ---------------------------------------------------------------------------
+# Patrol pending suggestions — stored per chat so user can reply with numbers
+# ---------------------------------------------------------------------------
+_pending_patrol_suggestions: dict[str, list[dict]] = {}  # chat_id → [{repo, title, body}, ...]
+
+
 def send_patrol_card(repo: str, repo_full: str, suggestions: list[dict]):
-    """Send patrol suggestion cards via Bot API (supports card interaction callbacks)."""
+    """Send patrol suggestions as plain text with numbered choices (no expensive cards).
+    User can reply '1', '2', '3' or describe what they want to execute.
+    """
     chat_id = os.environ.get("FEISHU_CHAT_ID", "")
     if not chat_id:
-        log.warning("FEISHU_CHAT_ID not set — cannot send interactive patrol cards")
+        log.warning("FEISHU_CHAT_ID not set — cannot send patrol suggestions")
         return
 
-    token = get_tenant_token()
-    if not token:
-        log.warning("No tenant token — skipping patrol cards")
+    if not suggestions:
         return
 
-    for s in suggestions[:3]:
+    repo_short = repo_full.split("/")[-1]
+    top = suggestions[:3]
+
+    # Store for later retrieval when user replies
+    _pending_patrol_suggestions[chat_id] = [
+        {"repo": repo_full, "title": s.get("title",""), "body": s.get("body","")}
+        for s in top
+    ]
+
+    # Build plain text message — no card, no callback needed
+    lines = [f"💡 **Patrol 建议 — {repo_short}**\n"]
+    for i, s in enumerate(top, 1):
         title = s.get("title", "")
-        body_text = s.get("body", "")
+        body = s.get("body", "")[:120]
         priority = s.get("priority", 60)
+        urgency = "🔴" if priority <= 30 else "🟡" if priority <= 60 else "🟢"
+        lines.append(f"**{i}.** {urgency} {title}")
+        if body:
+            lines.append(f"   {body}")
+        lines.append("")
 
-        card = build_patrol_card_v2(repo, title, body_text, priority, repo_full=repo_full)
+    lines.append("回复 **1** / **2** / **3** 立即实现，或回复 **跳过** 忽略所有建议。")
 
-        payload = json.dumps({
-            "receive_id": chat_id,
-            "msg_type": "interactive",
-            "content": json.dumps(card, ensure_ascii=False),
-        }, ensure_ascii=False).encode("utf-8")
+    text = "\n".join(lines)
+    send_text_to_group(text, chat_id)
+    log.info("Sent patrol suggestions as text: %d suggestions for %s", len(top), repo_short)
 
-        try:
-            req = urllib.request.Request(
-                "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
-                data=payload,
-                headers={
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Authorization": f"Bearer {token}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                result = json.loads(resp.read())
-                if result.get("code", 0) != 0:
-                    log.warning("Feishu Bot API error: %s", result)
-                else:
-                    log.info("Sent patrol card via Bot API: %s", title[:60])
-        except Exception as e:
-            log.warning("Failed to send patrol card via Bot API: %s", e)
+
+def _handle_patrol_reply(raw_text: str, chat_id: str, message_id: str):
+    """Handle numbered replies to patrol suggestions. Returns True if handled."""
+    suggestions = _pending_patrol_suggestions.get(chat_id, [])
+    if not suggestions:
+        return False
+
+    lower = raw_text.strip().lower()
+
+    # Skip all
+    if lower in ("跳过", "skip", "no", "不", "不用", "算了"):
+        _pending_patrol_suggestions.pop(chat_id, None)
+        reply_message(message_id, "⏭ 已忽略所有 Patrol 建议。")
+        return True
+
+    # Number selection: 1, 2, 3 or "1和2" or "1,2"
+    import re as _re
+    numbers = [int(n) for n in _re.findall(r'\b([123])\b', raw_text)]
+    if not numbers:
+        return False  # not a patrol reply, let normal AI handle it
+
+    results = []
+    for n in set(numbers):
+        if 1 <= n <= len(suggestions):
+            s = suggestions[n - 1]
+            ok, url = create_issue(s["repo"], s["title"], s["body"])
+            repo_short = s["repo"].split("/")[-1]
+            if ok:
+                results.append(f"✅ {repo_short}: {s['title'][:50]}\n   {url}")
+            else:
+                results.append(f"❌ {repo_short}: 创建失败 — {url[:100]}")
+
+    _pending_patrol_suggestions.pop(chat_id, None)
+    if results:
+        reply_message(message_id, "🚀 **已加入开发队列：**\n\n" + "\n\n".join(results))
+    return True
 
 
 if __name__ == "__main__":
     log.info("Feishu bot server on :%d (card JSON 2.0)", PORT)
     with http.server.HTTPServer(("0.0.0.0", PORT), Handler) as httpd:
         httpd.serve_forever()
+
