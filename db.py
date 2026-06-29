@@ -9,6 +9,9 @@ import json
 import logging
 import os
 import re
+import stat
+import subprocess
+import sys
 import sqlite3
 import time
 import yaml
@@ -637,3 +640,510 @@ def get_executable_repos() -> list[str]:
         return repos
     except Exception:
         return _executable_repos_cache or []
+
+
+# ---------------------------------------------------------------------------
+# Startup preflight / long-term invariants (issue #12)
+# ---------------------------------------------------------------------------
+#
+# preflight() is a PURE check: it never mutates the database or the filesystem
+# (it opens a throwaway read connection only to read schema_migrations). It is
+# safe to run from CI, self-update.sh, or any service at startup. Every result
+# — pass or fail — is appended to PREFLIGHT_LOG_FILE with a timestamp.
+#
+# assert_preflight_ok() wraps it for service entry points: on any violation it
+# logs every violation, best-effort files a `self-fix` GitHub issue, and exits 1
+# so systemd marks the unit failed — instead of the old behaviour of crashing
+# mid-job with an opaque traceback that needed manual SSH to diagnose.
+#
+# All paths/thresholds are env-overridable so the unit tests can build a fully
+# healthy (or deliberately broken) environment in a temp directory.
+
+PREFLIGHT_LOG_FILE = os.environ.get(
+    "PREFLIGHT_LOG_FILE", "/srv/claude-bot/watchdog/preflight.log"
+)
+PREFLIGHT_REPOS_DIR = os.environ.get("PREFLIGHT_REPOS_DIR", "/srv/claude-bot/repos")
+PREFLIGHT_WORKTREES_DIR = os.environ.get(
+    "PREFLIGHT_WORKTREES_DIR", "/srv/claude-bot/worktrees"
+)
+PREFLIGHT_LOGS_DIR = os.environ.get("PREFLIGHT_LOGS_DIR", "/srv/claude-bot/logs")
+PREFLIGHT_WATCHDOG_DIR = os.environ.get(
+    "PREFLIGHT_WATCHDOG_DIR",
+    os.environ.get("WATCHDOG_STATE_DIR", "/srv/claude-bot/watchdog"),
+)
+PREFLIGHT_ENV_FILE = os.environ.get(
+    "PREFLIGHT_ENV_FILE", "/etc/claude-bot/claude-bot.env"
+)
+PREFLIGHT_SELF_FIX_REPO = os.environ.get(
+    "SELF_FIX_REPO", "telleroutlook/claude-bot"
+)
+PREFLIGHT_SELF_FIX_LABEL = os.environ.get("SELF_FIX_LABEL", "self-fix")
+# Rate-limit self-fix issue filing so a restart loop on a broken env cannot
+# spam GitHub: at most one filed issue per window.
+PREFLIGHT_ISSUE_STATE_FILE = os.environ.get(
+    "PREFLIGHT_ISSUE_STATE_FILE",
+    str(Path(PREFLIGHT_WATCHDOG_DIR) / "preflight-issue.state"),
+)
+PREFLIGHT_ISSUE_COOLDOWN_SEC = int(
+    os.environ.get("PREFLIGHT_ISSUE_COOLDOWN_SEC", "3600")
+)
+
+
+class PreflightResult:
+    """Outcome of db.preflight(): a list of named checks, each with violations.
+
+    ``checks`` is a list of dicts: ``{name, ok, violations: [str], note?}``.
+    """
+
+    def __init__(self, checks: list):
+        self.checks = checks
+
+    @property
+    def ok(self) -> bool:
+        return all(c["ok"] for c in self.checks)
+
+    @property
+    def violations(self) -> list:
+        return [v for c in self.checks for v in c["violations"]]
+
+    def summary(self) -> str:
+        lines = ["PREFLIGHT %s" % ("OK" if self.ok else "FAIL")]
+        for c in self.checks:
+            tag = "OK" if c["ok"] else "FAIL"
+            extra = " (%s)" % c["note"] if c.get("note") else ""
+            lines.append("  [%s] %s%s" % (tag, c["name"], extra))
+            for v in c["violations"]:
+                lines.append("      - " + v)
+        return "\n".join(lines)
+
+
+def _uid_label(uid: int) -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_name or str(uid)
+    except Exception:
+        return str(uid)
+
+
+def _default_cmd_runner(argv):
+    """Default capability runner: run argv, return (rc, stdout, stderr). Never raises."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except FileNotFoundError:
+        return 127, "", argv[0] + ": command not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as e:
+        return 1, "", repr(e)
+
+
+def _check_fs_writable_owned(path: str, label: str, require_owner: bool = True) -> list:
+    out = []
+    try:
+        st = Path(path).stat()
+    except OSError:
+        out.append("%s: %s does not exist" % (label, path))
+        return out
+    if not os.access(path, os.W_OK):
+        out.append(
+            "%s: %s is not writable by %s (uid=%s, mode=%s)"
+            % (label, path, _uid_label(os.getuid()), os.getuid(),
+               stat.filemode(st.st_mode))
+        )
+    if require_owner and st.st_uid != os.getuid():
+        out.append(
+            "%s: %s is owned by %s (uid=%s), expected %s (uid=%s)"
+            % (label, path, _uid_label(st.st_uid), st.st_uid,
+               _uid_label(os.getuid()), os.getuid())
+        )
+    return out
+
+
+def _check_fs_readable(path: str, label: str) -> list:
+    out = []
+    if not Path(path).exists():
+        out.append("%s: %s does not exist" % (label, path))
+        return out
+    if not os.access(path, os.R_OK):
+        out.append(
+            "%s: %s is not readable by %s (uid=%s)"
+            % (label, path, _uid_label(os.getuid()), os.getuid())
+        )
+    return out
+
+
+def _check_file_permissions(db_path, repos_dir, worktrees_dir, logs_dir,
+                            watchdog_dir, env_file) -> list:
+    """1. claudebot owns & can write db / repos/*.git/objects / worktrees/* /
+    logs / watchdog; can read (read-only) the env file."""
+    out: list = []
+    # DB: if present must be writable+owned; if absent, parent must be writable
+    # (a fresh install creates the DB via open_db()).
+    if Path(db_path).exists():
+        out += _check_fs_writable_owned(db_path, "db")
+    else:
+        out += _check_fs_writable_owned(str(Path(db_path).parent), "db(parent)")
+    # repos/*.git/objects
+    rd = Path(repos_dir)
+    if rd.is_dir():
+        for gr in sorted(p for p in rd.iterdir() if p.is_dir() and p.name.endswith(".git")):
+            objs = gr / "objects"
+            if objs.exists():
+                out += _check_fs_writable_owned(str(objs), "repo.objects(%s)" % gr.name)
+            else:
+                out.append("repo.objects(%s): %s is missing an objects/ dir" % (gr.name, gr))
+    elif rd.exists():
+        out.append("repos: %s is not a directory" % repos_dir)
+    # else: repos dir absent on a fresh box — not fatal, skip.
+    # worktrees dir + immediate children
+    if Path(worktrees_dir).exists():
+        out += _check_fs_writable_owned(worktrees_dir, "worktrees")
+        for child in sorted(Path(worktrees_dir).iterdir()):
+            if child.is_dir():
+                out += _check_fs_writable_owned(str(child), "worktree(%s)" % child.name)
+    # logs / watchdog
+    out += _check_fs_writable_owned(logs_dir, "logs")
+    out += _check_fs_writable_owned(watchdog_dir, "watchdog")
+    # env file: must be readable (read-only expectation)
+    out += _check_fs_readable(env_file, "env")
+    return out
+
+
+def _check_capabilities(runner) -> list:
+    """2. sudoers entry present, gh auth ok, git available."""
+    out: list = []
+    # sudoers: `sudo -n systemctl is-active claude-scheduler` must work without a
+    # password. systemctl is-active exits non-zero for an inactive unit (rc==3),
+    # which is NOT a sudoers problem — only a password/permission denial is.
+    rc, stdout, stderr = runner(
+        ["sudo", "-n", "systemctl", "is-active", "claude-scheduler"]
+    )
+    comb = ((stdout or "") + "\n" + (stderr or "")).lower()
+    if rc == 0:
+        pass  # service active AND sudoers configured
+    elif "password" in comb or "not allowed" in comb or "a password is required" in comb:
+        out.append(
+            "sudoers: `sudo -n systemctl is-active claude-scheduler` needs a "
+            "password or is not permitted — sudoers entry missing: %s"
+            % (stderr or "").strip()
+        )
+    elif rc == 127:
+        out.append(
+            "sudoers: sudo/systemctl not available: %s" % (stderr or "").strip()
+        )
+    # else: rc != 0 but sudo ran without a password prompt (e.g. service
+    # inactive) → sudoers IS configured, which is what this check verifies.
+    # gh auth status
+    rc, stdout, stderr = runner(["gh", "auth", "status"])
+    if rc != 0:
+        out.append("gh: `gh auth status` failed (rc=%s): %s"
+                   % (rc, (stderr or stdout or "").strip()))
+    # git --version
+    rc, stdout, stderr = runner(["git", "--version"])
+    if rc != 0:
+        out.append("git: `git --version` failed (rc=%s): %s" % (rc, (stderr or "").strip()))
+    return out
+
+
+def _check_config(repos_config_path, require_paths_exist: bool) -> list:
+    """3. repos.yml parses; every enabled+full repo has an existing bare_repo_path."""
+    out: list = []
+    p = Path(repos_config_path)
+    if not p.exists():
+        out.append("config: %s does not exist" % repos_config_path)
+        return out
+    try:
+        cfg = yaml.safe_load(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        out.append("config: %s failed to parse: %s" % (repos_config_path, e))
+        return out
+    if not isinstance(cfg, dict):
+        out.append("config: %s top-level is not a mapping" % repos_config_path)
+        return out
+    repos = cfg.get("repositories")
+    if not isinstance(repos, list):
+        out.append("config: %s has no 'repositories' list" % repos_config_path)
+        return out
+    for r in repos:
+        if not isinstance(r, dict) or not r.get("enabled", True):
+            continue
+        if r.get("mode", "full") != "full":
+            continue
+        rid = r.get("id") or r.get("repo") or "?"
+        brp = r.get("bare_repo_path")
+        if not brp:
+            out.append("config: full-mode repo '%s' has no bare_repo_path" % rid)
+            continue
+        if require_paths_exist and not Path(brp).is_dir():
+            out.append(
+                "config: full-mode repo '%s' bare_repo_path '%s' does not exist"
+                % (rid, brp)
+            )
+    return out
+
+
+def _check_db_schema(conn, migrations_dir) -> list:
+    """4. schema_migrations.version matches the max migration version on disk."""
+    out: list = []
+    files = _discover_migrations(migrations_dir)
+    disk_max = max((v for v, _n, _p in files), default=None)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        if not exists:
+            out.append(
+                "db_schema: schema_migrations table missing — DB not initialised "
+                "by run_migrations()"
+            )
+            return out
+        row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+        db_max = row[0] if row is not None else None
+    except sqlite3.Error as e:
+        out.append("db_schema: cannot read schema_migrations: %s" % e)
+        return out
+    if db_max is None:
+        out.append("db_schema: schema_migrations has no rows — migrations not applied")
+        return out
+    if disk_max is None:
+        out.append("db_schema: no migration files found on disk in %s" % migrations_dir)
+        return out
+    if int(db_max) != int(disk_max):
+        out.append(
+            "db_schema: schema_migrations.version=%s != max migration on disk=%s"
+            % (db_max, disk_max)
+        )
+    return out
+
+
+def _append_preflight_log(result: PreflightResult, log_file: str) -> None:
+    """Every preflight result (pass + fail) → log_file with a timestamp."""
+    try:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        status = "PASS" if result.ok else "FAIL"
+        lines = ["%s preflight=%s" % (ts, status)]
+        for c in result.checks:
+            tag = "OK" if c["ok"] else "FAIL"
+            extra = " (%s)" % c["note"] if c.get("note") else ""
+            lines.append("  %s: %s%s" % (c["name"], tag, extra))
+            for v in c["violations"]:
+                lines.append("    - " + v)
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception as e:  # logging must never break startup
+        log.debug("Could not write preflight log: %s", e)
+
+
+def preflight(conn=None, *, config_only: bool = False, db_path=None,
+              repos_config_path=None, migrations_dir=None, env_file=None,
+              repos_dir=None, worktrees_dir=None, logs_dir=None,
+              watchdog_dir=None, runner=None, log_file=None) -> PreflightResult:
+    """Run all startup invariant checks. Pure: mutates nothing.
+
+    Pass ``config_only=True`` (or set ``PREFLIGHT_CONFIG_ONLY=1`` for the CLI)
+    to skip the host-specific checks (file permissions, capabilities, DB
+    schema) and only validate that ``repos.yml`` parses — suitable for CI,
+    where /srv/claude-bot and sudo/gh do not exist.
+    """
+    db_path = db_path or DB_PATH
+    repos_config_path = repos_config_path or REPOS_CONFIG_PATH
+    migrations_dir = migrations_dir or MIGRATIONS_DIR
+    env_file = env_file or PREFLIGHT_ENV_FILE
+    repos_dir = repos_dir or PREFLIGHT_REPOS_DIR
+    worktrees_dir = worktrees_dir or PREFLIGHT_WORKTREES_DIR
+    logs_dir = logs_dir or PREFLIGHT_LOGS_DIR
+    watchdog_dir = watchdog_dir or PREFLIGHT_WATCHDOG_DIR
+    runner = runner or _default_cmd_runner
+    log_file = log_file or PREFLIGHT_LOG_FILE
+
+    checks: list = []
+
+    if not config_only:
+        v = _check_file_permissions(
+            db_path, repos_dir, worktrees_dir, logs_dir, watchdog_dir, env_file
+        )
+        checks.append({"name": "file_permissions", "ok": not v, "violations": v})
+
+        v = _check_capabilities(runner)
+        checks.append({"name": "capabilities", "ok": not v, "violations": v})
+
+    v = _check_config(repos_config_path, require_paths_exist=not config_only)
+    checks.append({"name": "config", "ok": not v, "violations": v})
+
+    if not config_only:
+        schema_violations = None
+        if conn is not None:
+            schema_violations = _check_db_schema(conn, migrations_dir)
+        elif Path(db_path).exists():
+            try:
+                c = sqlite3.connect(db_path, timeout=5)
+                c.row_factory = sqlite3.Row
+                try:
+                    schema_violations = _check_db_schema(c, migrations_dir)
+                finally:
+                    c.close()
+            except sqlite3.Error as e:
+                schema_violations = ["db_schema: cannot open DB: %s" % e]
+        else:
+            # DB file absent: on a fresh install open_db() will create+migrate
+            # it. Not a violation — record as an informational note.
+            checks.append({
+                "name": "db_schema", "ok": True, "violations": [],
+                "note": "db file absent — will be created by open_db()",
+            })
+        if schema_violations is not None:
+            checks.append({
+                "name": "db_schema", "ok": not schema_violations,
+                "violations": schema_violations,
+            })
+
+    result = PreflightResult(checks)
+    _append_preflight_log(result, log_file)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Self-fix issue filing (best-effort, rate-limited, never raises)
+# ---------------------------------------------------------------------------
+
+def _default_gh_runner(argv, token=None):
+    env = os.environ.copy()
+    if token:
+        env["GH_TOKEN"] = token
+    try:
+        r = subprocess.run(["gh"] + list(argv), capture_output=True,
+                           text=True, timeout=60, env=env)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except Exception as e:
+        return 1, "", repr(e)
+
+
+_PREFLIGHT_ISSUE_MARKER = "preflight-invariant:v1"
+
+
+def build_preflight_issue_body(result: PreflightResult) -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines = [
+        "# Auto-filed by preflight self-check (db.preflight)",
+        "",
+        "<!-- %s -->" % _PREFLIGHT_ISSUE_MARKER,
+        "",
+        "**Detected:** %s" % ts,
+        "",
+        "The bot's startup invariant checks failed, so the worker / scheduler /",
+        "patrol refused to start (`exit 1`). Each violation below would previously",
+        "have required manual SSH to diagnose (wrong perms, missing sudo, stale",
+        "worktrees, etc.).",
+        "",
+        "## Violations",
+        "",
+    ]
+    for v in result.violations:
+        lines.append("- %s" % v)
+    lines += [
+        "",
+        "## Acceptance",
+        "",
+        "`bash bin/preflight.sh` exits 0 after the fix.",
+    ]
+    return "\n".join(lines)
+
+
+def _preflight_recently_filed(state_file: str, cooldown_sec: int) -> bool:
+    try:
+        if not Path(state_file).exists():
+            return False
+        last = float(Path(state_file).read_text(encoding="utf-8").strip() or "0")
+        return (time.time() - last) < cooldown_sec
+    except Exception:
+        return False
+
+
+def _preflight_mark_filed(state_file: str) -> None:
+    try:
+        Path(state_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(state_file).write_text(str(int(time.time())), encoding="utf-8")
+    except Exception as e:
+        log.debug("Could not write preflight issue state: %s", e)
+
+
+def file_preflight_issue(result: PreflightResult, *, repo=None, label=None,
+                         token=None, gh_runner=None, state_file=None,
+                         cooldown=None, component="service"):
+    """Best-effort file a `self-fix` issue for the violations. Never raises.
+
+    Rate-limited via ``state_file`` (one issue per ``cooldown`` seconds) so a
+    restart loop on a broken environment cannot spam GitHub. Returns the issue
+    URL on a fresh file, else None.
+    """
+    if result.ok:
+        return None
+    repo = repo or PREFLIGHT_SELF_FIX_REPO
+    label = label or PREFLIGHT_SELF_FIX_LABEL
+    token = token or os.environ.get("GH_TOKEN", "")
+    gh_runner = gh_runner or _default_gh_runner
+    state_file = state_file or PREFLIGHT_ISSUE_STATE_FILE
+    cooldown = cooldown if cooldown is not None else PREFLIGHT_ISSUE_COOLDOWN_SEC
+    if _preflight_recently_filed(state_file, cooldown):
+        log.info("preflight: self-fix issue filed recently — skipping (cooldown %ss)", cooldown)
+        return None
+    title = "[self-fix] preflight: %s startup invariants violated" % component
+    body = build_preflight_issue_body(result)
+    # Ensure the label exists (ignore failure — create_issue will still work).
+    gh_runner(["label", "create", label, "--repo", repo,
+               "--description", "Auto-filed by preflight self-check",
+               "--color", "d93f0b", "--force"], token)
+    rc, out, err = gh_runner(
+        ["issue", "create", "--repo", repo, "--title", title,
+         "--body", body, "--label", label], token
+    )
+    if rc == 0 and out:
+        _preflight_mark_filed(state_file)
+        return out.strip()
+    log.warning("preflight: could not file self-fix issue (rc=%s): %s",
+                rc, (err or out or "").strip())
+    return None
+
+
+def assert_preflight_ok(component: str = "service", **kwargs) -> PreflightResult:
+    """Run preflight; on any violation log all, file a self-fix issue, exit 1.
+
+    For service entry points (worker / scheduler / patrol). Returns the result
+    when ok so callers may log it.
+    """
+    result = preflight(**kwargs)
+    if not result.ok:
+        for v in result.violations:
+            log.error("[preflight:%s] FAIL: %s", component, v)
+        try:
+            file_preflight_issue(result, component=component)
+        except Exception as e:
+            log.warning("[preflight:%s] could not file self-fix issue: %s",
+                        component, e)
+        sys.exit(1)
+    return result
+
+
+def preflight_cli(argv=None) -> int:
+    """CLI entry for ``bin/preflight.sh`` / ``python3 db.py``. Returns 0/1."""
+    args = list(argv if argv is not None else sys.argv[1:])
+    config_only = os.environ.get("PREFLIGHT_CONFIG_ONLY", "").lower() in (
+        "1", "true", "yes",
+    )
+    if "--config-only" in args:
+        config_only = True
+    result = preflight(config_only=config_only)
+    print(result.summary())
+    if not result.ok:
+        try:
+            file_preflight_issue(result, component="preflight.sh")
+        except Exception as e:
+            log.warning("preflight: could not file self-fix issue: %s", e)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(preflight_cli())

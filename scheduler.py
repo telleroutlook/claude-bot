@@ -20,7 +20,7 @@ from pathlib import Path
 
 import yaml
 
-from db import open_db, DB_PATH
+from db import open_db, DB_PATH, assert_preflight_ok as _assert_preflight_ok
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1368,6 +1368,7 @@ def _cleanup_stale_deps(conn: sqlite3.Connection):
 
 def scheduler_loop():
     global _last_dep_health_check, _dep_cleanup_counter
+    _assert_preflight_ok("scheduler")   # refuse to start on a broken env (issue #12)
     conn = open_db()   # runs db.run_migrations() at startup (issue #8)
     log.info(
         "Scheduler started. DB=%s repos=%s poll=%ss ai_scoring=%s",

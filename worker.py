@@ -37,7 +37,12 @@ except ImportError:
 # Module imports from extracted packages
 # ---------------------------------------------------------------------------
 
-from db import open_db, write_status, get_executable_repos as _get_executable_repos
+from db import (
+    open_db,
+    write_status,
+    get_executable_repos as _get_executable_repos,
+    assert_preflight_ok as _assert_preflight_ok,
+)
 from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
     repo_circuit_open, record_repo_failure, record_repo_success,
@@ -778,6 +783,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
 
     # --- Step 4: commit and push ---
     log_section("GIT DIFF (before push)")
+    combined = ""
     try:
         diff = git(["diff", "HEAD"], cwd=worktree_path, check=False)
         staged = git(["diff", "--cached"], cwd=worktree_path, check=False)
@@ -790,6 +796,18 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     except Exception as e:
         log.warning("Could not capture diff: %s", e)
 
+    # Empty-PR detector (issue #12, consolidated): if Claude finished without a
+    # meaningful diff (< 3 changed lines), block the job up-front with a
+    # distinct stage so it is diagnosable instead of failing at push time.
+    diff_lines = combined.count("\n") + 1 if combined else 0
+    if diff_lines < 3:
+        mark_blocked(
+            conn, job_id,
+            "Claude produced an empty or trivial diff (%d line(s)) — nothing to PR" % diff_lines,
+            stage="empty_diff_detected",
+        )
+        return
+
     conn.execute("UPDATE jobs SET stage='pushing', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
     conn.commit()
     write_status(conn)
@@ -798,7 +816,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         commit_and_push(worktree_path, title, issue_number, branch, base_branch)
     except RuntimeError as e:
         if "No changes staged" in str(e):
-            mark_blocked(conn, job_id, "No changes produced by Claude")
+            mark_blocked(
+                conn, job_id, "No changes produced by Claude",
+                stage="empty_diff_detected",
+            )
             return
         if "Rebase conflict" in str(e):
             log.warning("Rebase conflict on push, scheduling retry: %s", str(e)[:200])
@@ -934,17 +955,17 @@ def mark_failed(conn: sqlite3.Connection, job_id: int, error: str):
     record_error_event(conn, job_id, error, stage="failed_retry")
 
 
-def mark_blocked(conn: sqlite3.Connection, job_id: int, reason: str):
+def mark_blocked(conn: sqlite3.Connection, job_id: int, reason: str, stage: str = "blocked"):
     conn.execute("""
-        UPDATE jobs SET state='blocked', stage='blocked',
+        UPDATE jobs SET state='blocked', stage=?,
             last_error=?, finished_at=CURRENT_TIMESTAMP,
             lease_owner=NULL, lease_expires_at=NULL,
             updated_at=CURRENT_TIMESTAMP
         WHERE id=?
-    """, (reason[:2000], job_id))
+    """, (stage, reason[:2000], job_id))
     conn.commit()
-    log.warning("Job %d blocked: %s", job_id, reason)
-    record_error_event(conn, job_id, reason, stage="blocked")
+    log.warning("Job %d blocked (%s): %s", job_id, stage, reason)
+    record_error_event(conn, job_id, reason, stage=stage)
     # Also clean worktree
     row = conn.execute("SELECT worktree_path, repo FROM jobs WHERE id=?", (job_id,)).fetchone()
     if row and row["worktree_path"] and Path(row["worktree_path"]).exists():
@@ -1428,6 +1449,10 @@ def worker_loop(worker_id: str):
     global WORKER_ID, _current_db_path
     WORKER_ID = worker_id
     _current_db_path = DB_PATH
+    # Refuse to start on a broken environment (issue #12): logs every
+    # violation, files a self-fix issue, and exits 1 BEFORE touching the DB,
+    # so an invariant breach never escalates into an opaque mid-job crash.
+    _assert_preflight_ok("worker")
     conn = open_db()   # runs db.run_migrations() at startup (issue #8)
     log.info("Worker %s started. DB=%s", worker_id, DB_PATH)
     check_claude_version()
