@@ -530,7 +530,7 @@ def patrol_iteration(repo_cfg: dict, repo_path: str) -> list[dict]:
 # Main patrol run
 # ---------------------------------------------------------------------------
 
-def run_patrol(repo_cfg: dict):
+def run_patrol(repo_cfg: dict, conn: sqlite3.Connection):
     repo = repo_cfg["repo"]
     repo_id = repo_cfg["id"]
     log.info("=== Patrol start: %s ===", repo)
@@ -564,6 +564,16 @@ def run_patrol(repo_cfg: dict):
     if len(open_patrol_issues) >= 10:
         log.info("[%s] %d patrol issues already open — skipping patrol to avoid flooding",
                  repo, len(open_patrol_issues))
+        mark_patrolled(repo)
+        return
+
+    # Also skip if this repo already has many pending bot jobs
+    pending_bot_jobs = conn.execute("""
+        SELECT COUNT(*) FROM jobs
+        WHERE repo=? AND state IN ('pending','fixing','remote_ci_failed','review_failed')
+    """, (repo,)).fetchone()[0]
+    if pending_bot_jobs >= 5:
+        log.info("[%s] %d pending bot jobs — skipping patrol to avoid competing", repo, pending_bot_jobs)
         mark_patrolled(repo)
         return
 
@@ -666,7 +676,7 @@ def main():
             env={**os.environ, "GH_TOKEN": GH_TOKEN},
         )
 
-    run_patrol(repo_cfg)
+    run_patrol(repo_cfg, conn)
 
 
 if __name__ == "__main__":

@@ -1193,6 +1193,22 @@ def recover_expired_leases(conn: sqlite3.Connection):
 # Main loop
 # ---------------------------------------------------------------------------
 
+def provider_is_rate_limited(conn: sqlite3.Connection) -> bool:
+    """Return True if the provider is currently rate-limited (skip expensive AI calls)."""
+    row = conn.execute("""
+        SELECT status, paused_until FROM provider_account_state
+        WHERE provider='zai-glm'
+    """).fetchone()
+    if not row:
+        return False
+    if row["status"] in ("rate_limited", "quota_exhausted"):
+        if row["paused_until"]:
+            now_str = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+            if row["paused_until"] > now_str:
+                return True
+    return False
+
+
 def load_repos_yml() -> list[dict]:
     path = Path(REPOS_CONFIG_PATH)
     if not path.exists():
@@ -1256,11 +1272,20 @@ def scheduler_loop():
                     log.exception("Error processing repo %s", repo)
 
             # Batch-score new member jobs (includes dependency analysis)
-            if new_member_jobs:
+            rate_limited = provider_is_rate_limited(conn)
+
+            if new_member_jobs and not rate_limited:
                 log.info("Scoring %d new member job(s) with dependency analysis...", len(new_member_jobs))
                 assign_priorities(conn, new_member_jobs)
                 for j in new_member_jobs:
                     _repos_needing_dep_reanalysis.add(j["repo"])
+            elif new_member_jobs and rate_limited:
+                log.info("Provider rate-limited — skipping AI scoring, using heuristics")
+                for job in new_member_jobs:
+                    priority, reason = heuristic_priority(job["title"], job["model_tier"])
+                    conn.execute("UPDATE jobs SET priority=?, priority_reason=?, depends_on_jobs=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                 (priority, reason + " (rate-limited fallback)", "[]", job["job_id"]))
+                conn.commit()
 
             # Check for recent merges and add their repos to the reanalysis set
             recently_merged = conn.execute("""
@@ -1271,15 +1296,21 @@ def scheduler_loop():
                 _repos_needing_dep_reanalysis.add(row["repo"])
 
             # Re-analyze deps only for repos that had new activity this cycle
-            if _repos_needing_dep_reanalysis:
-                reanalyze_existing_deps(conn, repos=list(_repos_needing_dep_reanalysis))
+            if not rate_limited:
+                if _repos_needing_dep_reanalysis:
+                    reanalyze_existing_deps(conn, repos=list(_repos_needing_dep_reanalysis))
+                    _repos_needing_dep_reanalysis.clear()
+                elif not new_member_jobs:
+                    # Fallback: periodic full scan when nothing else triggered it
+                    reanalyze_existing_deps(conn)
+            else:
                 _repos_needing_dep_reanalysis.clear()
-            elif not new_member_jobs:
-                # Fallback: periodic full scan when nothing else triggered it
-                reanalyze_existing_deps(conn)
 
             # Advance external discussion state machines
-            process_external_discussions(conn, new_external_ids)
+            if not rate_limited:
+                process_external_discussions(conn, new_external_ids)
+            else:
+                log.info("Provider rate-limited — skipping external discussion evaluation")
 
             # Update priority for existing pending jobs if priority:critical label was added
             conn.execute("""

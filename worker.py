@@ -23,6 +23,18 @@ from zoneinfo import ZoneInfo
 import yaml
 
 # ---------------------------------------------------------------------------
+# Optional notification integration
+# ---------------------------------------------------------------------------
+
+try:
+    from notify import notify_merged, notify_failed, notify_circuit_breaker, notify_rate_limited
+except ImportError:
+    def notify_merged(*a, **k): pass
+    def notify_failed(*a, **k): pass
+    def notify_circuit_breaker(*a, **k): pass
+    def notify_rate_limited(*a, **k): pass
+
+# ---------------------------------------------------------------------------
 # Graceful SIGTERM / SIGHUP shutdown
 # ---------------------------------------------------------------------------
 
@@ -188,6 +200,7 @@ def write_status(conn: sqlite3.Connection):
                 (SELECT COUNT(*) FROM jobs WHERE state='max_retry_exceeded') as failed,
                 (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')) as pending,
                 (SELECT COUNT(*) FROM jobs WHERE state='running') as running,
+                (SELECT COUNT(*) FROM jobs WHERE state IN ('rate_limit_paused','quota_exhausted')) as rate_limited,
                 (SELECT COALESCE(SUM(token_input),0) FROM jobs) as total_token_input,
                 (SELECT COALESCE(SUM(token_output),0) FROM jobs) as total_token_output
         """).fetchone()
@@ -200,6 +213,7 @@ def write_status(conn: sqlite3.Connection):
             "merged": stats["merged"],
             "failed": stats["failed"],
             "pending": stats["pending"],
+            "rate_limited": stats["rate_limited"],
             "running": stats["running"],
             "total_tokens": stats["total_token_input"] + stats["total_token_output"],
             "current_job": dict(running_job) if running_job else None,
@@ -283,7 +297,7 @@ def compute_pause_until(error_code: str | None, text: str, provider_retry_count:
     elif error_code == "1302":
         delta = timedelta(minutes=20)
     elif error_code == "unknown_429":
-        delta = timedelta(minutes=30)
+        delta = timedelta(minutes=10)
     else:
         base = min(120, 5 * (2 ** min(provider_retry_count, 5)))
         delta = timedelta(minutes=base)
@@ -390,6 +404,10 @@ def handle_provider_error(conn: sqlite3.Connection, job_id: int, provider: str,
 
     conn.commit()
     log.warning("Provider error [%s/%s] job=%d paused until %s", error_type, code, job_id, pause_until)
+    try:
+        notify_rate_limited("zai-glm", pause_until)
+    except Exception:
+        pass
 
 
 def record_provider_success(conn: sqlite3.Connection, provider: str):
@@ -649,14 +667,37 @@ def run_claude(
                                             "1311", "1313", "1314", "1315",
                                             "1316", "1317", "1318", "1319", "1320", "1321"]):
             log.warning("Provider error detected in Claude output")
-            return False, output, 0, 0
+            log.debug("Provider error response (first 500 chars): %s", output[:500])
+            try:
+                d = json.loads(output.split('\n')[0] if '\n' in output else output)
+                usage = d.get("usage", {})
+                tok_in = usage.get("input_tokens", 0)
+                tok_out = usage.get("output_tokens", 0)
+            except Exception:
+                tok_in, tok_out = 0, 0
+            return False, output, tok_in, tok_out
         if "rate limit" in output.lower() or "429" in output or "quota" in output.lower():
             log.warning("Rate limit / quota error in Claude output")
-            return False, output, 0, 0
+            log.debug("Provider error response (first 500 chars): %s", output[:500])
+            try:
+                d = json.loads(output.split('\n')[0] if '\n' in output else output)
+                usage = d.get("usage", {})
+                tok_in = usage.get("input_tokens", 0)
+                tok_out = usage.get("output_tokens", 0)
+            except Exception:
+                tok_in, tok_out = 0, 0
+            return False, output, tok_in, tok_out
 
         if result.returncode != 0:
             log.warning("Claude exited with returncode=%d", result.returncode)
-            return False, output, 0, 0
+            try:
+                d = json.loads(output.split('\n')[0] if '\n' in output else output)
+                usage = d.get("usage", {})
+                tok_in = usage.get("input_tokens", 0)
+                tok_out = usage.get("output_tokens", 0)
+            except Exception:
+                tok_in, tok_out = 0, 0
+            return False, output, tok_in, tok_out
 
         # Parse JSON result — treat error_max_turns as partial success (may have made changes)
         try:
@@ -1205,6 +1246,21 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
         pr_url_short = f"https://github.com/{repo}/pull/{pr_number}"
         gh(["issue", "comment", str(issue_number), "--repo", repo,
             "--body", f"✅ Implemented and merged in {pr_url_short}"], check=False)
+    except Exception:
+        pass
+    try:
+        gh(["issue", "close", str(issue_number), "--repo", repo,
+            "--comment", "Closed — implemented and merged."], check=False)
+        log.info("Closed issue #%d", issue_number)
+    except Exception:
+        pass
+    try:
+        tok_row = conn.execute(
+            "SELECT COALESCE(token_input,0)+COALESCE(token_output,0) as total FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+        total_tokens = tok_row["total"] if tok_row else 0
+        notify_merged(repo, issue_number, title, pr_number, total_tokens)
     except Exception:
         pass
     try:
@@ -1775,6 +1831,10 @@ def mark_max_retry(conn: sqlite3.Connection, job_id: int, stage: str, reason: st
         )
         # Post diagnostic comment
         post_failure_comment(repo, issue_number, stage, row["retry_count"], reason, diagnosis)
+        try:
+            notify_failed(repo, issue_number, row["title"], stage, reason)
+        except Exception:
+            pass
         # Remove claude label so the issue is not re-queued automatically
         gh(["issue", "edit", str(issue_number), "--repo", repo,
             "--remove-label", "claude"], check=False)
@@ -1860,6 +1920,10 @@ def record_repo_failure(conn: sqlite3.Connection, repo: str, reason: str):
         """, (paused_until, repo))
         conn.commit()
         log.warning("Repo circuit breaker OPEN for %s — paused until %s", repo, paused_until)
+        try:
+            notify_circuit_breaker(repo, REPO_CIRCUIT_BREAKER_PAUSE_HOURS)
+        except Exception:
+            pass
         # Post GitHub issue alert
         try:
             gh(["issue", "create", "--repo", repo,
