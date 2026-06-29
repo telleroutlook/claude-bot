@@ -432,10 +432,20 @@ def run_migrations(conn, migrations_dir=None) -> None:
             log.info("Migration %s adopted (effect already present)", filename)
             continue
 
-        # Apply the migration inside its own BEGIN/COMMIT transaction.
+        # Apply the migration inside our own managed transaction. The file's
+        # own BEGIN/COMMIT were stripped by _split_sql_statements() so that we,
+        # not the script, own the transaction. We open it explicitly and run
+        # each statement with conn.execute(): Connection.executescript() issues
+        # an implicit COMMIT before running, which would defeat conn.rollback()
+        # below and let a half-applied migration escape the transaction. The
+        # explicit BEGIN is also required because Python's sqlite3 module does
+        # not auto-wrap DDL (CREATE/ALTER) in a transaction, so the migration's
+        # DDL and the schema_migrations insert must share a transaction we open.
         started = time.monotonic()
         try:
-            conn.executescript(sql)
+            conn.execute("BEGIN")
+            for stmt in _split_sql_statements(sql):
+                conn.execute(stmt)
             conn.execute(
                 "INSERT INTO schema_migrations(version, checksum) VALUES (?, ?)",
                 (version, checksum),
