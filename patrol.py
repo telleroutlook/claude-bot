@@ -630,6 +630,14 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bo
 
     # Sort by priority, deduplicate against open issues, cap at max
     all_suggestions.sort(key=lambda x: x.get("priority", 100))
+    # Clean dismissed suggestions older than 30 days
+    try:
+        conn.execute(
+            "DELETE FROM patrol_dismissed WHERE dismissed_at < datetime('now', '-30 days')"
+        )
+        conn.commit()
+    except Exception:
+        pass
     actionable = []
     for s in all_suggestions:
         if len(actionable) >= MAX_ISSUES_PER_PATROL:

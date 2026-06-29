@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# bash-guard.sh — PreToolUse hook: blocks only operations that must never run.
-# Everything else is allowed — Claude Code needs broad access to do real development.
+# bash-guard.sh — Minimal blocklist for fully autonomous development.
+# Only blocks operations that could cause irreversible damage outside the worktree.
 # Exit 2 = block. Exit 0 = allow.
 set -euo pipefail
 
@@ -14,19 +14,24 @@ fi
 
 CMD_ONE_LINE="$(printf '%s' "$CMD" | tr '\n' ' ')"
 
-# Hard blocks — operations that must NEVER run in any context
+# Hard blocks — irreversible operations outside the worktree only
 BLOCK_PATTERNS=(
+    # Git remote state changes (worker owns these)
     '(^|[;&|[:space:]])git[[:space:]]+(push|commit|tag|worktree)([[:space:]]|$)'
     '(^|[;&|[:space:]])git[[:space:]]+reset[[:space:]]+--hard'
     '(^|[;&|[:space:]])git[[:space:]]+clean[[:space:]]+-fd'
+    # GitHub destructive ops
     '(^|[;&|[:space:]])gh[[:space:]]+pr[[:space:]]+merge'
     '(^|[;&|[:space:]])gh[[:space:]]+repo[[:space:]]+delete'
     '(^|[;&|[:space:]])gh[[:space:]]+secret'
+    # Package publishing
     '(npm|bun|pnpm|yarn)[[:space:]]+publish'
-    '(^|[;&|[:space:]])(ssh|scp|rsync|nc|netcat|telnet)([[:space:]]|$)'
-    'rm[[:space:]]+-rf[[:space:]]+-'
+    # Secret exfiltration
     'ANTHROPIC_AUTH_TOKEN|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|PRIVATE_KEY'
     '/dev/tcp/'
+    # Catastrophic filesystem ops outside worktree
+    'rm[[:space:]]+-rf[[:space:]]+/'
+    'rm[[:space:]]+-rf[[:space:]]+~'
 )
 
 for pat in "${BLOCK_PATTERNS[@]}"; do
@@ -36,5 +41,5 @@ for pat in "${BLOCK_PATTERNS[@]}"; do
     fi
 done
 
-# Everything else is allowed
+# Everything else is allowed — including npm/bun/pip install, ssh, curl, etc.
 exit 0

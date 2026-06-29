@@ -91,7 +91,9 @@ def compute_pause_until(error_code: str | None, text: str, provider_retry_count:
     elif error_code == "1302":
         delta = timedelta(minutes=20)
     elif error_code == "unknown_429":
-        delta = timedelta(minutes=10)
+        # Exponential backoff: 10, 20, 40, 60 min, capped at 60
+        base = min(60, 10 * (2 ** min(provider_retry_count, 3)))
+        delta = timedelta(minutes=base)
     else:
         base = min(120, 5 * (2 ** min(provider_retry_count, 5)))
         delta = timedelta(minutes=base)
@@ -164,7 +166,11 @@ def provider_gate_allows_claim(conn: sqlite3.Connection, provider: str, model_ti
 def handle_provider_error(conn: sqlite3.Connection, job_id: int, provider: str,
                            model_tier: str, error_text: str):
     error_type, code = classify_provider_error(error_text)
-    pause_until = compute_pause_until(code, error_text, 0)
+    provider_retry_count = conn.execute(
+        "SELECT provider_retry_count FROM jobs WHERE id=?", (job_id,)
+    ).fetchone()
+    provider_retry_count = provider_retry_count[0] if provider_retry_count else 0
+    pause_until = compute_pause_until(code, error_text, provider_retry_count)
 
     state_map = {
         "rate_limited": "rate_limit_paused",

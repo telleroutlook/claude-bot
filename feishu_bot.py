@@ -430,8 +430,8 @@ def handle_card_action(event: dict) -> dict:
                 title_hash = hashlib.md5(title.lower().encode()).hexdigest()[:12]
                 db_conn = sqlite3.connect(DB_PATH, timeout=5)
                 db_conn.execute(
-                    "INSERT OR IGNORE INTO patrol_dismissed(repo, title_hash) VALUES(?,?)",
-                    (repo, title_hash)
+                    "INSERT OR IGNORE INTO patrol_dismissed(repo, title_hash, title) VALUES(?,?,?)",
+                    (repo, title_hash, title[:200])
                 )
                 db_conn.commit()
                 db_conn.close()
@@ -522,7 +522,7 @@ For general questions about the queue or progress, answer from the context above
 
 After gathering any needed information, respond with ONLY valid JSON:
 {{
-  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "cancel_job" | "requeue_job" | "unknown",
+  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "cancel_job" | "requeue_job" | "list_dismissed" | "unknown",
   "repo": "<full repo name, only for create_issue>",
   "title": "<English issue title with fix:/feat:/docs: prefix, only for create_issue>",
   "body": "<English acceptance criteria, only for create_issue>",
@@ -838,6 +838,30 @@ def _requeue_job(issue_number: int) -> str:
         return f"❌ 重新排队失败：{e}"
 
 
+def _list_dismissed_suggestions() -> str:
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT repo, title_hash, title, dismissed_at
+            FROM patrol_dismissed
+            ORDER BY dismissed_at DESC LIMIT 10
+        """).fetchall()
+        conn.close()
+        if not rows:
+            return "📋 没有已忽略的建议。"
+        lines = ["📋 **最近忽略的 Patrol 建议（最多10条）：**"]
+        for r in rows:
+            repo_short = r["repo"].split("/")[-1]
+            dismissed_date = r["dismissed_at"][:10]
+            title_display = r["title"][:60] if r["title"] else f"hash:{r['title_hash']}"
+            lines.append(f"  • {repo_short}: {title_display} ({dismissed_date})")
+        lines.append("\n提示：忽略记录30天后自动过期。")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"查询失败：{e}"
+
+
 def handle_message(event: dict, message_id: str):
     """Process an incoming @bot message. Runs in a background thread."""
     msg_content = event.get("message", {}).get("content", "{}")
@@ -956,6 +980,10 @@ def handle_message(event: dict, message_id: str):
             return
         issue_number = int(m.group(1))
         result = _requeue_job(issue_number)
+        reply_message(message_id, result)
+
+    elif intent == "list_dismissed":
+        result = _list_dismissed_suggestions()
         reply_message(message_id, result)
 
     else:

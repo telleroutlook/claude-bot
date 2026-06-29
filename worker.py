@@ -178,7 +178,9 @@ MAX_HARD_JOBS_PER_DAY = int(os.environ.get("MAX_HARD_JOBS_PER_DAY", "1"))
 MAX_ULTRACODE_JOBS_PER_DAY = int(os.environ.get("MAX_ULTRACODE_JOBS_PER_DAY", "0"))
 JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 45 min
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
-MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))  # default 1 for stability
+MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))  # default 2, drops to 1 after rate limit
+MAX_CONCURRENT_AFTER_RATELIMIT = int(os.environ.get("MAX_CONCURRENT_AFTER_RATELIMIT", "1"))
+RATELIMIT_CONCURRENCY_COOLDOWN = int(os.environ.get("RATELIMIT_CONCURRENCY_COOLDOWN", "1800"))  # 30 min
 
 WORKER_ID = "1"  # overridden by CLI arg
 
@@ -411,6 +413,23 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                           merged_today=merged_today, total_merged=total_merged)
         except Exception:
             notify_merged(repo, issue_number, title, pr_number, total_tokens)
+    except Exception:
+        pass
+    # Milestone notification every 5 merges today
+    try:
+        merged_today_count = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE state='merged' AND DATE(finished_at)=DATE('now')"
+        ).fetchone()[0]
+        if merged_today_count > 0 and merged_today_count % 5 == 0:
+            try:
+                from notify import notify
+                notify(
+                    f"🎉 今日已完成第 **{merged_today_count}** 个任务！\n累计合并 {total_merged} 个任务。",
+                    feishu_title=f"🎉 里程碑：今日第{merged_today_count}个",
+                    feishu_color="purple",
+                )
+            except Exception:
+                pass
     except Exception:
         pass
     try:
@@ -646,13 +665,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         log.info("Local test failed (attempt %d/%d), asking Claude to fix", ci_retries, max_ci)
         fix_prompt = (
             f"The previous implementation failed local verification.\n\n"
-            f"Command:\n{test_cmd_str}\n\n"
-            f"Output:\n{truncate_log(test_output)}\n\n"
-            f"Fix the issue.\n"
-            f"Do not weaken tests.\n"
-            f"Do not skip tests.\n"
-            f"Do not run git or gh.\n"
-            f"Keep changes scoped.\n"
+            f"Command: {test_cmd_str}\n\n"
+            f"Error (key lines only):\n{truncate_log(test_output)}\n\n"
+            f"Fix only the specific error above. Do not re-implement everything.\n"
+            f"Do not weaken tests. Do not run git or gh.\n"
         )
         fix_success, fix_output, tok_in, tok_out = run_claude(
             prompt=fix_prompt,
@@ -770,12 +786,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         log.debug("%s", ci_logs[:5000] if ci_logs else "(no logs retrieved)")
 
         fix_prompt = (
-            f"The previous implementation failed remote CI.\n\n"
-            f"CI logs:\n{truncate_log(ci_logs)}\n\n"
-            f"Fix the issue.\n"
-            f"Do not weaken tests.\n"
-            f"Do not skip tests.\n"
-            f"Do not run git or gh.\n"
+            f"Remote CI failed. Fix only the specific CI error.\n\n"
+            f"CI error (key lines):\n{truncate_log(ci_logs)}\n\n"
+            f"Do not re-implement everything. Target only the failing test/check.\n"
+            f"Do not weaken tests. Do not run git or gh.\n"
         )
         _ci_fix_unused, _ci_fix_out, tok_in, tok_out = run_claude(
             prompt=fix_prompt,
@@ -1002,12 +1016,21 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
             log.debug("Provider gate blocked claim for model_tier=%s", row["model_tier"])
             return None
 
-        # Global concurrency gate — limit parallel jobs across all workers
+        # Global concurrency gate — dynamic: normal=2, after rate limit=1 for cooldown period
+        recent_rate_limit = conn.execute("""
+            SELECT MAX(updated_at) FROM jobs
+            WHERE state='rate_limit_paused'
+              AND updated_at > datetime('now', ? || ' seconds')
+        """, (f"-{RATELIMIT_CONCURRENCY_COOLDOWN}",)).fetchone()[0]
+        effective_concurrency = MAX_CONCURRENT_AFTER_RATELIMIT if recent_rate_limit else MAX_CONCURRENT_JOBS
+
         running_count = conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE state IN ('running','reviewing','merging')"
         ).fetchone()[0]
-        if running_count >= MAX_CONCURRENT_JOBS:
-            log.debug("Concurrency limit reached (%d/%d) — queuing", running_count, MAX_CONCURRENT_JOBS)
+        if running_count >= effective_concurrency:
+            log.debug("Concurrency limit reached (%d/%d%s) — queuing",
+                      running_count, effective_concurrency,
+                      " [rate-limit cooldown]" if recent_rate_limit else "")
             return None
 
         # Repo mode gate: skip discuss_only repos — they have no bare_repo_path

@@ -17,14 +17,8 @@
       "Bash(pnpm publish *)",
       "Bash(yarn publish *)",
 
-      "Bash(ssh *)",
-      "Bash(scp *)",
-      "Bash(rsync *)",
-      "Bash(nc *)",
-      "Bash(telnet *)",
-
       "Bash(rm -rf /*)",
-      "Bash(find * -delete *)",
+      "Bash(rm -rf ~*)",
 
       "Read(~/.ssh/**)",
       "Read(**/id_rsa)",

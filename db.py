@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS patrol_dismissed (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
   title_hash TEXT NOT NULL,
+  title TEXT DEFAULT '',
   dismissed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(repo, title_hash)
 );
@@ -160,6 +161,7 @@ MIGRATIONS = [
     "ALTER TABLE jobs ADD COLUMN token_input INTEGER DEFAULT 0",
     "ALTER TABLE jobs ADD COLUMN token_output INTEGER DEFAULT 0",
     "CREATE TABLE IF NOT EXISTS patrol_dismissed (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, title_hash TEXT NOT NULL, dismissed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(repo, title_hash))",
+    "ALTER TABLE patrol_dismissed ADD COLUMN title TEXT DEFAULT ''",
 ]
 
 

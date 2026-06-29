@@ -82,11 +82,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 lines = f.readlines()
             last_200 = "".join(lines[-200:])
 
+            if not last_200:
+                last_200 = "(log file is empty)"
+
+            data = last_200.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            self.wfile.write(last_200.encode("utf-8"))
+            self.wfile.write(data)
+            self.wfile.flush()
         except Exception as e:
             self.send_response(500)
             self.end_headers()
