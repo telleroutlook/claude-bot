@@ -178,7 +178,7 @@ MAX_HARD_JOBS_PER_DAY = int(os.environ.get("MAX_HARD_JOBS_PER_DAY", "1"))
 MAX_ULTRACODE_JOBS_PER_DAY = int(os.environ.get("MAX_ULTRACODE_JOBS_PER_DAY", "0"))
 JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 45 min
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
-MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "3"))  # max parallel jobs across all workers
+MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))  # default 1 for stability
 
 WORKER_ID = "1"  # overridden by CLI arg
 
@@ -550,6 +550,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     write_status(conn)
     total_tok_in = 0
     total_tok_out = 0
+    last_outputs: list[str] = []  # stuck-loop detection — must be initialized before any run_claude call
 
     if enable_ultracode:
         prompt_prefix = (
