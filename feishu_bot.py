@@ -560,7 +560,7 @@ Important:
 
 
 def get_queue_summary() -> str:
-    """Query DB for current queue status."""
+    """Query DB for comprehensive queue status including all issues."""
     try:
         conn = sqlite3.connect(DB_PATH, timeout=5)
         conn.row_factory = sqlite3.Row
@@ -588,30 +588,58 @@ def get_queue_summary() -> str:
             "SELECT COUNT(*) FROM jobs WHERE state='rate_limit_paused'"
         ).fetchone()[0]
 
-        next_jobs = conn.execute("""
-            SELECT '#'||issue_number||' '||substr(title,1,35) as info
+        # All active jobs with their status
+        all_active = conn.execute("""
+            SELECT issue_number, state, stage, priority, substr(title,1,45) as title,
+              CASE state
+                WHEN 'running' THEN '▶️ 执行中'
+                WHEN 'reviewing' THEN '🔍 审查中'
+                WHEN 'merged' THEN '✅ 已合并'
+                WHEN 'pending' THEN '⏳ 等待'
+                WHEN 'fixing' THEN '🔧 修复中'
+                WHEN 'remote_ci_failed' THEN '❌ CI失败'
+                WHEN 'review_failed' THEN '⚠️ 审查失败'
+                WHEN 'rate_limit_paused' THEN '⏸ 限流'
+                ELSE state
+              END as status_label
             FROM jobs
-            WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
-            ORDER BY priority ASC, created_at ASC LIMIT 3
+            WHERE state NOT IN ('blocked','max_retry_exceeded','discussion')
+            ORDER BY
+              CASE state WHEN 'running' THEN 0 WHEN 'reviewing' THEN 1
+                         WHEN 'merged' THEN 10 ELSE 5 END,
+              priority ASC, created_at ASC
+            LIMIT 20
+        """).fetchall()
+
+        # Recent merges (today)
+        recent_merged = conn.execute("""
+            SELECT issue_number, substr(title,1,45) as title
+            FROM jobs WHERE state='merged' AND DATE(finished_at)=DATE('now')
+            ORDER BY finished_at DESC LIMIT 5
         """).fetchall()
 
         conn.close()
 
-        lines = ["📊 **队列状态**"]
+        lines = ["📊 **开发队列完整状态**"]
         if running:
-            lines.append(f"▶️ 正在执行：{running['repo']}#{running['issue_number']} — {running['title']}")
+            lines.append(f"\n▶️ **正在执行**：#{running['issue_number']} {running['title']}")
         else:
-            lines.append("▶️ 当前空闲")
+            lines.append("\n▶️ 当前空闲")
 
-        lines.append(f"⏳ 待执行：{pending} 个")
+        lines.append(f"⏳ 待执行：{pending} 个 | ✅ 今日合并：{merged_today} 个 | 累计：{total_merged} 个")
         if rate_limited:
             lines.append(f"⏸ 限流暂停：{rate_limited} 个")
-        lines.append(f"✅ 今日合并：{merged_today} 个 / 累计 {total_merged} 个")
 
-        if next_jobs:
-            lines.append("\n**接下来执行：**")
-            for j in next_jobs:
-                lines.append(f"  • {j['info']}")
+        # Show all active issues
+        if all_active:
+            lines.append("\n**所有任务状态：**")
+            for j in all_active:
+                lines.append(f"  {j['status_label']} **#{j['issue_number']}** {j['title']}")
+
+        if recent_merged:
+            lines.append("\n**今日已完成：**")
+            for j in recent_merged:
+                lines.append(f"  ✅ #{j['issue_number']} {j['title']}")
 
         return "\n".join(lines)
     except Exception as e:
@@ -640,7 +668,7 @@ def handle_message(event: dict, message_id: str):
         raw_text = msg_content
 
     if not raw_text:
-        reply_message(message_id, "👋 你好！请告诉我你需要什么：\n• 创建任务：「ati fix: xxx」\n• 查看队列：「队列状态」\n• 查看进度：「当前任务」")
+        reply_message(message_id, "👋 你好！可以直接用自然语言告诉我你需要什么，比如询问任务进度、创建开发任务等。")
         return
 
     log.info("Processing message from %s: %r", sender, raw_text[:80])
@@ -669,7 +697,7 @@ def handle_message(event: dict, message_id: str):
         body = parsed.get("body", raw_text).strip()
 
         if not title:
-            reply_message(message_id, "❓ 请提供任务标题，例如：\n「ati fix: 登录按钮无响应」")
+            reply_message(message_id, "❓ 请描述要做什么以及针对哪个仓库，我来帮你创建任务。")
             return
 
         # Fix 6: High-risk operation — send confirm card instead of executing immediately
@@ -725,12 +753,12 @@ def handle_message(event: dict, message_id: str):
         if response:
             reply_message(message_id, response)
         else:
+            # Generate dynamic help from REPO_ALIASES
+            repo_list = ", ".join(f"{k}={v.split('/')[-1]}" for k, v in REPO_ALIASES.items() if len(k) <= 3)
             reply_message(message_id,
-                "🤖 我可以帮你：\n"
-                "• **创建任务**：描述要做什么，指定仓库（如「ati」「was」「bs」）\n"
-                "• **查询进度**：用自然语言问，比如「进度如何」「还有几个」「在做什么」\n\n"
-                "仓库简称：ati=agent-trust-infra, was=wasmagent, js=wasmagent-js, bs=bscode\n"
-                "无需遵循固定格式，直接问就好。"
+                f"🤖 直接用自然语言告诉我你想做什么，我会理解并执行。\n\n"
+                f"**可以问**：任务进度、还有几个待执行、某个 issue 完成了吗、帮我创建一个修复任务...\n"
+                f"**仓库简称**：{repo_list}"
             )
 
 
