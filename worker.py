@@ -1778,6 +1778,23 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
             log.debug("Provider gate blocked claim for model_tier=%s", row["model_tier"])
             return None
 
+        # Repo mode gate: skip discuss_only repos — they have no bare_repo_path
+        try:
+            repo_cfg = repo_config_for_job(row["repo"])
+            if repo_cfg.get("mode", "full") == "discuss_only":
+                log.warning("Skipping job %d — repo %s is discuss_only", row["id"], row["repo"])
+                conn.execute("""
+                    UPDATE jobs SET state='blocked', stage='discuss_only_mode',
+                        last_error='repo is discuss_only — no code execution allowed',
+                        lease_owner=NULL, lease_expires_at=NULL,
+                        finished_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+                    WHERE id=?
+                """, (row["id"],))
+                conn.commit()
+                return None
+        except Exception:
+            pass  # repo not registered — let execute_job handle it
+
         # Dependency gate: skip if blocking deps not yet merged
         satisfied, blocking = dependencies_satisfied(conn, row["id"])
         if not satisfied:
