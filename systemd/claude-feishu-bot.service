@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude Bot Feishu Interactive Bot Server
+After=network-online.target
+
+[Service]
+Type=simple
+User=claudebot
+WorkingDirectory=/srv/claude-bot
+EnvironmentFile=/etc/claude-bot/claude-bot.env
+ExecStart=/usr/bin/python3 /srv/claude-bot/feishu_bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

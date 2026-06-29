@@ -593,33 +593,57 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection):
 
     # Sort by priority, deduplicate against open issues, cap at max
     all_suggestions.sort(key=lambda x: x.get("priority", 100))
-    filed = 0
+    actionable = []
     for s in all_suggestions:
-        if filed >= MAX_ISSUES_PER_PATROL:
+        if len(actionable) >= MAX_ISSUES_PER_PATROL:
             break
         title = s.get("title", "").strip()
         body = s.get("body", "").strip()
         if not title or not body:
             continue
-        # Deduplicate: skip if a similar issue already exists
         keyword = title.split(":")[-1].strip()[:40]
         if issue_already_exists(open_issues, keyword):
             log.info("[%s] Skipping duplicate: %r", repo, title[:60])
             continue
+        actionable.append(s)
 
-        body_with_context = (
-            f"{body}\n\n"
-            f"---\n"
-            f"_Filed by automated patrol ({patrol_fn_name(s)}) on "
-            f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}._"
-        )
-        result = file_issue(repo, title, body_with_context, labels=["claude", "patrol"])
-        if result:
-            filed += 1
-            # Add to open_issues so next iteration checks dedup
-            open_issues.append({"number": 0, "title": title, "labels": []})
+    if not actionable:
+        log.info("[%s] All suggestions were duplicates", repo)
+        mark_patrolled(repo)
+        return
 
-    log.info("[%s] Filed %d issue(s) from patrol", repo, filed)
+    # Check if Feishu interactive bot is available
+    feishu_bot_available = bool(os.environ.get("FEISHU_APP_ID"))
+
+    if feishu_bot_available:
+        # Send interactive cards with 「立即实现」buttons — user decides what to implement
+        try:
+            from feishu_bot import send_patrol_card
+            send_patrol_card(repo_id, repo, actionable)
+            log.info("[%s] Sent %d patrol suggestion(s) as Feishu cards", repo, len(actionable))
+        except Exception as e:
+            log.exception("[%s] Failed to send Feishu patrol cards: %s", repo, e)
+            # Fallback: file issues directly
+            feishu_bot_available = False
+
+    if not feishu_bot_available:
+        # No interactive bot — file issues directly (old behavior)
+        filed = 0
+        for s in actionable:
+            title = s.get("title", "").strip()
+            body = s.get("body", "").strip()
+            body_with_context = (
+                f"{body}\n\n"
+                f"---\n"
+                f"_Filed by automated patrol ({patrol_fn_name(s)}) on "
+                f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}._"
+            )
+            result = file_issue(repo, title, body_with_context, labels=["claude", "patrol"])
+            if result:
+                filed += 1
+                open_issues.append({"number": 0, "title": title, "labels": []})
+        log.info("[%s] Filed %d issue(s) from patrol", repo, filed)
+
     mark_patrolled(repo)
 
 
