@@ -210,7 +210,7 @@ def write_status(conn: sqlite3.Connection):
             FROM jobs WHERE state='running' LIMIT 1
         """).fetchone()
         rate_limit_resumes = conn.execute("""
-            SELECT MAX(next_retry_at) FROM jobs WHERE state='rate_limit_paused'
+            SELECT MIN(next_retry_at) FROM jobs WHERE state='rate_limit_paused'
         """).fetchone()[0]
         import time as _time
         recovers_in = None
@@ -236,15 +236,47 @@ def write_status(conn: sqlite3.Connection):
             "merged_today": stats["merged_today"],
             "current_job": dict(running_job) if running_job else None,
         }
+        max_tokens_job = conn.execute("""
+            SELECT issue_number, token_input+token_output as tokens, substr(title,1,50) as title
+            FROM jobs WHERE state='merged' AND token_input+token_output > 0
+            ORDER BY token_input+token_output DESC LIMIT 1
+        """).fetchone()
+        status["max_tokens_single_job"] = {
+            "issue_number": max_tokens_job["issue_number"],
+            "tokens": max_tokens_job["tokens"],
+            "title": max_tokens_job["title"],
+        } if max_tokens_job else None
         retry_reasons = conn.execute("""
-            SELECT stage, COUNT(*) as cnt
+            SELECT
+                CASE
+                    WHEN stage LIKE '%ci%' OR stage LIKE '%fix%' THEN 'ci_failure'
+                    WHEN stage LIKE '%review%' THEN 'review_failure'
+                    WHEN stage LIKE '%timeout%' THEN 'timeout'
+                    WHEN stage LIKE '%discuss%' OR stage LIKE '%excluded%' THEN 'infra_excluded'
+                    WHEN retry_count > 0 AND ci_retry_count = 0 THEN 'implementation_retry'
+                    WHEN ci_retry_count > 0 THEN 'test_failure'
+                    ELSE stage
+                END as reason,
+                COUNT(*) as cnt
             FROM jobs
             WHERE retry_count > 0 OR ci_retry_count > 0
-            GROUP BY stage
+            GROUP BY reason
             ORDER BY cnt DESC
-            LIMIT 5
+            LIMIT 6
         """).fetchall()
-        status["retry_breakdown"] = {r["stage"]: r["cnt"] for r in retry_reasons}
+        status["retry_breakdown"] = {r["reason"]: r["cnt"] for r in retry_reasons}
+        today_completed = conn.execute("""
+            SELECT issue_number, substr(title,1,40) as title, token_input+token_output as tokens
+            FROM jobs WHERE state='merged' AND DATE(finished_at)=DATE('now')
+            ORDER BY finished_at DESC LIMIT 5
+        """).fetchall()
+        status["today_summary"] = {
+            "merged": stats["merged_today"],
+            "recent": [
+                {"issue": r["issue_number"], "title": r["title"], "tokens": r["tokens"]}
+                for r in today_completed
+            ],
+        }
         repo_stats = conn.execute("""
             SELECT repo,
                 SUM(CASE WHEN state='merged' THEN 1 ELSE 0 END) as merged,

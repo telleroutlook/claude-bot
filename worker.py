@@ -1203,7 +1203,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                 dep = conn.execute("SELECT issue_number, state FROM jobs WHERE id=?", (bid,)).fetchone()
                 if dep:
                     blocking_states.append(f"#{dep['issue_number']}({dep['state']})")
-            log.info("Job %d skipped — waiting for deps: %s", row["id"], ", ".join(blocking_states))
+            log.debug("Job %d skipped — waiting for deps: %s", row["id"], ", ".join(blocking_states))
             _exec_repos2 = _get_executable_repos()
             _ph2 = ",".join("?" * len(_exec_repos2)) if _exec_repos2 else "''"
             row2 = conn.execute(f"""
