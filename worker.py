@@ -1788,8 +1788,9 @@ def dependencies_satisfied(conn: sqlite3.Connection, job_id: int) -> tuple[bool,
     ).fetchall()
 
     blocking = []
+    terminal_states = {"merged", "blocked", "max_retry_exceeded", "provider_blocked"}
     for dep in deps:
-        if dep["state"] != "merged":
+        if dep["state"] not in terminal_states:
             blocking.append(dep["id"])
 
     return len(blocking) == 0, blocking
@@ -1911,7 +1912,8 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                   AND (j.lease_expires_at IS NULL OR j.lease_expires_at < datetime('now'))
                   AND j.repo != ?
                   AND NOT EXISTS (SELECT 1 FROM json_each(j.depends_on_jobs) d
-                                  JOIN jobs dep ON dep.id=d.value WHERE dep.state != 'merged')
+                                  JOIN jobs dep ON dep.id=d.value
+                                  WHERE dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked'))
                 ORDER BY j.priority ASC, j.created_at ASC LIMIT 1
             """, (row["repo"],)).fetchone()
             if not row2:
@@ -1938,7 +1940,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                     SELECT 1 FROM jobs dep
                     WHERE dep.id IN (
                       SELECT value FROM json_each(j.depends_on_jobs)
-                    ) AND dep.state != 'merged'
+                    ) AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked')
                   )
                 ORDER BY j.priority ASC, j.created_at ASC
                 LIMIT 1
