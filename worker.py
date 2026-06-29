@@ -59,6 +59,10 @@ from claude_ops import (
     diagnose_failure, post_failure_comment, effort_for_job,
     JOB_HARD_TIMEOUT_SECS,
 )
+from self_edit import (
+    is_self_edit_repo, engage as engage_self_edit, release as release_self_edit,
+    expected_files_from_issue, changed_files_in_worktree, SelfEditHeartbeat,
+)
 
 # ---------------------------------------------------------------------------
 # Graceful SIGTERM / SIGHUP shutdown
@@ -1288,6 +1292,36 @@ def worker_loop(worker_id: str):
                 (str(log_path), job["id"]),
             )
             conn.commit()
+
+            # Self-edit safety guard (issue #6): if this job edits the bot
+            # itself, claim a self-edit lock so the watchdog / self-update do
+            # not restart or redeploy the worker mid-job.
+            self_edit_engaged = False
+            self_edit_heartbeat: SelfEditHeartbeat | None = None
+            if is_self_edit_repo(job["repo"]):
+                try:
+                    expected = expected_files_from_issue(
+                        job["body"] or "", job["title"] or "",
+                    )
+                    engage_self_edit(conn, job["id"], job["repo"],
+                                     job["issue_number"], expected)
+                    self_edit_engaged = True
+                    # Keep the lock fresh while we are alive so a long job is
+                    # not mistaken for stale; a crashed worker stops
+                    # heartbeating and the watchdog reclaims it after 30 min.
+                    self_edit_heartbeat = SelfEditHeartbeat(job["id"], DB_PATH)
+                    self_edit_heartbeat.start()
+                    log.warning(
+                        "SELF_EDIT_MODE engaged for job %d (repo=%s) — "
+                        "watchdog service-restart suppressed",
+                        job["id"], job["repo"],
+                    )
+                except Exception:
+                    log.exception(
+                        "Could not engage SELF_EDIT_MODE for job %d — "
+                        "continuing without the guard", job["id"],
+                    )
+
             try:
                 execute_job(conn, job)
             except Exception:
@@ -1295,6 +1329,27 @@ def worker_loop(worker_id: str):
                 log.error("FULL TRACEBACK:\n%s", traceback.format_exc())
                 mark_failed(conn, job["id"], "unhandled exception")
             finally:
+                if self_edit_heartbeat is not None:
+                    self_edit_heartbeat.stop()
+                if self_edit_engaged:
+                    try:
+                        final = conn.execute(
+                            "SELECT state, worktree_path, base_branch FROM jobs WHERE id=?",
+                            (job["id"],),
+                        ).fetchone()
+                        success = bool(final and final["state"] == "merged")
+                        changed = changed_files_in_worktree(
+                            final["worktree_path"] if final else None,
+                            final["base_branch"] if final else "main",
+                        ) if final else []
+                        release_self_edit(conn, job["id"], success, changed)
+                        log.info("SELF_EDIT_MODE released for job %d (success=%s)",
+                                 job["id"], success)
+                    except Exception:
+                        log.exception(
+                            "Could not release SELF_EDIT_MODE for job %d",
+                            job["id"],
+                        )
                 close_job_log()
                 _current_job_id = None   # clear after job completes
                 write_status(conn)
