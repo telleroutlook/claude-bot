@@ -50,6 +50,59 @@ resolve_github_alert() {
     [ -f "$state_file" ] && rm -f "$state_file" || true
 }
 
+# ---------------------------------------------------------------------------
+# Self-edit safety guard (issue #6).
+# A job that edits telleroutlook/claude-bot itself claims a row in the
+# self_edit_locks table (status='active') via worker.py. While any such lock
+# is active we must NOT restart services (the running worker may be executing
+# code that is being changed). Stale locks (held > SELF_EDIT_STALE_MINUTES,
+# default 30) are force-released here as a safety net.
+# ---------------------------------------------------------------------------
+SELF_EDIT_LOG_FILE="${SELF_EDIT_LOG:-$WATCHDOG_STATE_DIR/self-edit.log}"
+SELF_EDIT_STALE_MINUTES="${SELF_EDIT_STALE_MINUTES:-30}"
+# Validate: must be a positive integer, else fall back to the default.
+case "$SELF_EDIT_STALE_MINUTES" in
+    *[!0-9]*|'') SELF_EDIT_STALE_MINUTES=30 ;;
+esac
+
+self_edit_active() {
+    # Returns 0 (true) if any self-edit lock is currently active.
+    [ -f "$DB_PATH" ] || return 1
+    local n
+    n=$(sqlite3 "$DB_PATH" \
+        "SELECT COUNT(*) FROM self_edit_locks WHERE status='active';" \
+        2>/dev/null || echo 0)
+    [ "${n:-0}" -gt 0 ]
+}
+
+release_stale_self_edit() {
+    # Force-release active self-edit locks held longer than the stale threshold
+    # and append an audit entry to self-edit.log for each.
+    [ -f "$DB_PATH" ] || return 0
+    local stale_ids
+    stale_ids=$(sqlite3 "$DB_PATH" \
+        "SELECT job_id FROM self_edit_locks
+         WHERE status='active'
+           AND engaged_at < datetime('now','-${SELF_EDIT_STALE_MINUTES} minutes');" \
+        2>/dev/null || echo "")
+    [ -z "$stale_ids" ] && return 0
+
+    mkdir -p "$WATCHDOG_STATE_DIR"
+    local ts jid
+    while IFS= read -r jid; do
+        [ -z "$jid" ] && continue
+        sqlite3 "$DB_PATH" \
+            "UPDATE self_edit_locks
+             SET status='force_released', released_at=CURRENT_TIMESTAMP
+             WHERE job_id=$jid AND status='active';" 2>/dev/null || true
+        ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+        printf '{"ts":"%s","event":"force_release","job_id":%s,"reason":"stale: held > %s min"}\n' \
+            "$ts" "$jid" "$SELF_EDIT_STALE_MINUTES" >> "$SELF_EDIT_LOG_FILE"
+        echo "$(date -u) Force-released stale self-edit lock for job $jid (held > ${SELF_EDIT_STALE_MINUTES} min)" \
+            >> "$WATCHDOG_STATE_DIR/watchdog.log"
+    done <<< "$stale_ids"
+}
+
 check_db_health() {
     # Detect stuck running jobs (lease expired but still running in DB)
     local stuck
@@ -98,6 +151,14 @@ for service in "${SERVICES[@]}"; do
     fi
 
     echo "$(date -u) WARNING: $service is $state — attempting restart" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+
+    # Self-edit guard (issue #6): do not restart services while a job is
+    # editing the bot itself — a restart would swap code under the worker.
+    if self_edit_active; then
+        echo "$(date -u) SELF_EDIT_MODE active — suppressing restart of $service (state=$state)" \
+            >> "$WATCHDOG_STATE_DIR/watchdog.log"
+        continue
+    fi
 
     restart_count_file="$WATCHDOG_STATE_DIR/${service//\//_}.restarts"
     count=0
@@ -181,6 +242,10 @@ PYEOF
 
 # DB health check
 check_db_health
+
+# Self-edit safety net (issue #6): force-release stale self-edit locks so a
+# crashed worker cannot pin the bot in self-edit mode indefinitely.
+release_stale_self_edit
 
 # Queue deadlock check
 check_queue_health
