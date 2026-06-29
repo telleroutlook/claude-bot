@@ -529,6 +529,73 @@ def heuristic_priority(title: str, model_tier: str) -> tuple[int, str]:
     return 60, "heuristic: normal task"
 
 
+def score_and_analyze_deps_with_suffix(issues: list[dict], suffix: str) -> dict[int, dict]:
+    """Like score_and_analyze_deps but appends a suffix to the prompt."""
+    if not issues:
+        return {}
+    issue_text = json.dumps([
+        {
+            "id": i["job_id"],
+            "repo": i["repo"],
+            "issue_number": i["issue_number"],
+            "title": i["title"],
+            "body": (i["body"] or "")[:400],
+            "labels": i["labels"],
+            "model_tier": i["model_tier"],
+        }
+        for i in issues
+    ], ensure_ascii=False, indent=2)
+    text = call_ai(SCORE_AND_DEPS_PROMPT + issue_text + suffix, max_tokens=2048)
+    parsed = parse_json_from_ai(text)
+    if not isinstance(parsed, list):
+        return {}
+    result = {}
+    valid_ids = {i["job_id"] for i in issues}
+    for item in parsed:
+        try:
+            job_id = int(item["id"])
+            priority = max(1, min(100, int(item.get("priority", 100))))
+            reason = str(item.get("reason", ""))[:200]
+            depends_on = [
+                int(d) for d in item.get("depends_on", [])
+                if int(d) in valid_ids and int(d) != job_id
+            ]
+            result[job_id] = {"priority": priority, "reason": reason, "depends_on": depends_on}
+        except (KeyError, ValueError, TypeError):
+            pass
+    return result
+
+
+def detect_cycles(scores: dict[int, dict]) -> list[int]:
+    """Return list of job_ids involved in cycles. Uses DFS."""
+    in_cycle: list[int] = []
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color = {jid: WHITE for jid in scores}
+
+    def dfs(jid: int) -> bool:
+        color[jid] = GRAY
+        for dep in scores.get(jid, {}).get("depends_on", []):
+            if dep not in color:
+                continue
+            if color[dep] == GRAY:
+                if jid not in in_cycle:
+                    in_cycle.append(jid)
+                if dep not in in_cycle:
+                    in_cycle.append(dep)
+                return True
+            if color[dep] == WHITE and dfs(dep):
+                if jid not in in_cycle:
+                    in_cycle.append(jid)
+                return True
+        color[jid] = BLACK
+        return False
+
+    for jid in list(scores.keys()):
+        if color[jid] == WHITE:
+            dfs(jid)
+    return in_cycle
+
+
 def assign_priorities(conn: sqlite3.Connection, new_jobs: list[dict]):
     """Score new jobs and write priority + dependency graph to DB."""
     if not new_jobs:
@@ -546,6 +613,29 @@ def assign_priorities(conn: sqlite3.Connection, new_jobs: list[dict]):
         return
 
     scores = score_and_analyze_deps(new_jobs)
+
+    # Cycle detection — max 1 retry with explicit "no cycles" instruction
+    cycles = detect_cycles(scores)
+    if cycles:
+        log.warning("Circular dependencies detected involving jobs %s — retrying analysis", cycles)
+        retry_prompt_suffix = (
+            "\n\nIMPORTANT: The previous analysis produced circular dependencies. "
+            "Do NOT create circular depends_on relationships. "
+            "If A depends on B, then B must NOT depend on A (directly or transitively). "
+            "When in doubt, use an empty depends_on array."
+        )
+        retry_issues = [i for i in new_jobs if i["job_id"] in cycles]
+        if retry_issues:
+            # Re-score only the jobs involved in cycles
+            retry_scores = score_and_analyze_deps_with_suffix(retry_issues, retry_prompt_suffix)
+            scores.update(retry_scores)
+            # Second check — if still cyclic, clear deps for involved jobs
+            cycles2 = detect_cycles(scores)
+            if cycles2:
+                log.warning("Cycles persist after retry for jobs %s — clearing their deps", cycles2)
+                for jid in cycles2:
+                    if jid in scores:
+                        scores[jid]["depends_on"] = []
 
     for job in new_jobs:
         job_id = job["job_id"]
