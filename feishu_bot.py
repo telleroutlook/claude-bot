@@ -496,6 +496,9 @@ def handle_message(event: dict, message_id: str):
                 "• **查看队列**：「队列状态」「当前任务」\n\n"
                 "仓库简称：ati=agent-trust-infra, was=wasmagent, js=wasmagent-js, bs=bscode"
             )
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
