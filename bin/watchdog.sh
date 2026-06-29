@@ -207,6 +207,34 @@ SELECT
     find "$WATCHDOG_STATE_DIR" -name "token-report-*.done" -mtime +7 -delete 2>/dev/null || true
 fi
 
+# Soft daily token budget check
+DAILY_TOKEN_SOFT_LIMIT="${DAILY_TOKEN_SOFT_LIMIT:-300000}"
+if command -v sqlite3 &>/dev/null && [ -f "$DB_PATH" ]; then
+    TOKENS_TODAY=$(sqlite3 "$DB_PATH" "
+        SELECT COALESCE(SUM(token_input+token_output),0) FROM jobs
+        WHERE DATE(finished_at)=DATE('now');" 2>/dev/null || echo "0")
+    if [ "$TOKENS_TODAY" -gt "$DAILY_TOKEN_SOFT_LIMIT" ]; then
+        TOKEN_WARN_FLAG="$WATCHDOG_STATE_DIR/token-warn-$(date +%Y-%m-%d).flag"
+        if [ ! -f "$TOKEN_WARN_FLAG" ]; then
+            touch "$TOKEN_WARN_FLAG"
+            echo "$(date -u) TOKEN WARNING: today=${TOKENS_TODAY} > limit=${DAILY_TOKEN_SOFT_LIMIT}" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+            if [ -n "${FEISHU_WEBHOOK_URL:-}" ]; then
+                python3 - <<PYEOF 2>/dev/null || true
+import os, sys
+sys.path.insert(0, '/srv/claude-bot')
+os.environ.setdefault('FEISHU_WEBHOOK_URL', '$FEISHU_WEBHOOK_URL')
+os.environ.setdefault('FEISHU_SIGN_KEY', '${FEISHU_SIGN_KEY:-}')
+try:
+    from notify import notify
+    notify("今日 Token 消耗 **${TOKENS_TODAY}**，超过软限制 ${DAILY_TOKEN_SOFT_LIMIT}。\n\n可通过 MAX_CONCURRENT_JOBS=1 降低并发，或检查是否有异常大的 job。", feishu_title="⚠️ 每日 Token 超限提醒", feishu_color="orange")
+except Exception as e:
+    print(e)
+PYEOF
+            fi
+        fi
+    fi
+fi
+
 # Daily summary Feishu notification (sent at 10 PM local time ± 30min window)
 HOUR=$(date +%H)
 SUMMARY_FLAG="$WATCHDOG_STATE_DIR/daily-summary-$(date +%Y-%m-%d).flag"

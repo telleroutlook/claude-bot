@@ -72,6 +72,9 @@ _repos_needing_dep_reanalysis: set[str] = set()
 # Timestamp of last dep health check (0 → runs on first cycle)
 _last_dep_health_check: float = 0.0
 
+# Counter for periodic stale dep cleanup (runs every 10 cycles)
+_dep_cleanup_counter: int = 0
+
 
 # ---------------------------------------------------------------------------
 # GitHub helpers
@@ -1277,8 +1280,48 @@ def load_repos_yml() -> list[dict]:
     return [r for r in cfg.get("repositories", []) if r.get("enabled", True)]
 
 
+def _cleanup_stale_deps(conn: sqlite3.Connection):
+    """Remove references to terminal-state jobs from depends_on_jobs."""
+    try:
+        rows = conn.execute("""
+            SELECT id, depends_on_jobs FROM jobs
+            WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+              AND depends_on_jobs != '[]'
+        """).fetchall()
+
+        changed = 0
+        for row in rows:
+            try:
+                deps = json.loads(row["depends_on_jobs"] or "[]")
+                if not deps:
+                    continue
+                # Check which deps are in terminal states
+                placeholders = ",".join("?" * len(deps))
+                terminal_deps = conn.execute(
+                    f"SELECT id FROM jobs WHERE id IN ({placeholders})"
+                    f" AND state IN ('merged','blocked','max_retry_exceeded','provider_blocked')",
+                    deps
+                ).fetchall()
+                terminal_ids = {r["id"] for r in terminal_deps}
+                if terminal_ids:
+                    new_deps = [d for d in deps if d not in terminal_ids]
+                    conn.execute(
+                        "UPDATE jobs SET depends_on_jobs=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (json.dumps(new_deps), row["id"])
+                    )
+                    changed += 1
+            except Exception:
+                pass
+
+        if changed:
+            conn.commit()
+            log.info("Cleaned stale deps from %d jobs", changed)
+    except Exception as e:
+        log.warning("Dep cleanup error: %s", e)
+
+
 def scheduler_loop():
-    global _last_dep_health_check
+    global _last_dep_health_check, _dep_cleanup_counter
     conn = open_db()
     log.info(
         "Scheduler started. DB=%s repos=%s poll=%ss ai_scoring=%s",
@@ -1426,6 +1469,11 @@ def scheduler_loop():
                     _last_dep_health_check = time.time()
                 except Exception:
                     log.exception("Dep health check error")
+
+            # Periodic cleanup of stale dependency references (every 10 cycles ≈ 20 min)
+            _dep_cleanup_counter += 1
+            if _dep_cleanup_counter % 10 == 0:
+                _cleanup_stale_deps(conn)
 
         except Exception:
             log.exception("Scheduler loop error")

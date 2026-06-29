@@ -224,6 +224,25 @@ def repo_config_for_job(job_repo: str) -> dict:
 # High-peak window check
 # ---------------------------------------------------------------------------
 
+def _estimate_issue_complexity(title: str, body: str) -> str:
+    """Estimate issue complexity to set appropriate max_turns. Returns 'low'/'normal'/'high'."""
+    title_lower = title.lower()
+    body_len = len(body or "")
+
+    # Low complexity signals
+    if any(w in title_lower for w in ("test:", "docs:", "readme", "comment", "typo", "rename")):
+        if body_len < 500:
+            return "low"
+
+    # High complexity signals
+    if any(w in title_lower for w in ("feat:", "refactor", "migrate", "architecture")):
+        return "high"
+    if body_len > 2000:
+        return "high"
+
+    return "normal"
+
+
 def is_high_peak() -> bool:
     try:
         start_str, end_str = HIGH_COST_PAUSE_WINDOW.split("-")
@@ -261,6 +280,8 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                            model_alias, effort, review_tier, repo_cfg, job,
                            worktree_path, pr_number, head_sha, pr_url,
                            automerge, review_retries, max_review, bare_repo_path):
+    total_tok_in = 0
+    total_tok_out = 0
     while review_retries <= max_review:
         review = run_ai_review(
             worktree_path=worktree_path,
@@ -273,6 +294,14 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             repo_cfg=repo_cfg,
             job=job,
         )
+
+        # Accumulate reviewer tokens into total_tok_in/out
+        try:
+            from claude_ops import _last_reviewer_tokens
+            total_tok_in += _last_reviewer_tokens[0]
+            total_tok_out += _last_reviewer_tokens[1]
+        except Exception:
+            pass
 
         if review is None:
             review_retries += 1
@@ -372,6 +401,12 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
         UPDATE jobs SET state='merged', stage='merged',
             finished_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?
     """, (job_id,))
+    # Persist reviewer token usage accumulated during review loop
+    if total_tok_in or total_tok_out:
+        conn.execute(
+            "UPDATE jobs SET token_input=token_input+?, token_output=token_output+?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (total_tok_in, total_tok_out, job_id),
+        )
     conn.commit()
     record_provider_success(conn, "zai-glm")
     record_repo_success(conn, repo)
@@ -515,6 +550,15 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         and not is_high_peak()
     )
 
+    complexity = _estimate_issue_complexity(title, body)
+    if complexity == "low":
+        max_turns = 15  # was 30
+        log.info("Low-complexity issue detected — limiting to %d turns", max_turns)
+    elif model_tier == "hard":
+        max_turns = 40
+    else:
+        max_turns = 30
+
     log.info(
         "Executing job %d: %s#%d [%s/%s] effort=%s ultracode=%s",
         job_id, repo, issue_number, model_tier, review_tier, effort, enable_ultracode,
@@ -598,11 +642,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             f"Prefer sequential inspect → implement → verify → review.\n\n"
         )
     else:
-        max_turns_label = 40 if model_tier == "hard" else 30
         prompt_prefix = (
             f"/goal Implement GitHub Issue #{issue_number} until: `{test_cmd_str}` exits 0, "
             f"git diff is focused on the issue, and acceptance criteria are satisfied; "
-            f"or stop after {max_turns_label} turns.\n\n"
+            f"or stop after {max_turns} turns.\n\n"
         )
 
     implement_prompt = (
@@ -619,7 +662,6 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         + "- Run relevant local checks if allowed by policy.\n"
     )
 
-    max_turns = 40 if model_tier == "hard" else 30
     success, output, tok_in, tok_out = run_claude(
         prompt=implement_prompt,
         worktree_path=worktree_path,

@@ -13,6 +13,10 @@ import subprocess
 
 log = logging.getLogger("claude_ops")
 
+# Stores token usage from the most recent _call_reviewer_api call.
+# Read by worker.py after run_ai_review returns.
+_last_reviewer_tokens: tuple[int, int] = (0, 0)
+
 from git_ops import git, gh
 
 # ---------------------------------------------------------------------------
@@ -219,6 +223,8 @@ def truncate_log(text: str, max_chars: int = 12000) -> str:
 
 def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
     """Direct API call to reviewer model — guarantees JSON output, no multi-turn narrative."""
+    global _last_reviewer_tokens
+    _last_reviewer_tokens = (0, 0)
     import urllib.request as _urllib_request
     env = os.environ.copy()
     token = env.get("ANTHROPIC_AUTH_TOKEN", "")
@@ -242,6 +248,12 @@ def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
         )
         with _urllib_request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read())
+        # Extract and store token usage
+        usage = data.get("usage", {})
+        tok_in = usage.get("input_tokens", 0)
+        tok_out = usage.get("output_tokens", 0)
+        _last_reviewer_tokens = (tok_in, tok_out)
+        log.info("Reviewer API tokens: input=%d output=%d", tok_in, tok_out)
         text = data["content"][0]["text"].strip()
         log.info("Direct reviewer API returned %d chars", len(text))
 
