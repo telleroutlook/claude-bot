@@ -179,7 +179,7 @@ MAX_ULTRACODE_JOBS_PER_DAY = int(os.environ.get("MAX_ULTRACODE_JOBS_PER_DAY", "0
 JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 45 min
 TOKEN_ALERT_THRESHOLD = int(os.environ.get("TOKEN_ALERT_THRESHOLD", "80000"))
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
-MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "2"))  # default 2, drops to 1 after rate limit
+MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))  # default 1 for stability
 MAX_CONCURRENT_AFTER_RATELIMIT = int(os.environ.get("MAX_CONCURRENT_AFTER_RATELIMIT", "1"))
 RATELIMIT_CONCURRENCY_COOLDOWN = int(os.environ.get("RATELIMIT_CONCURRENCY_COOLDOWN", "1800"))  # 30 min
 
