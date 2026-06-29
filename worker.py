@@ -98,6 +98,9 @@ LOG_DIR = os.environ.get("LOG_DIR", "/srv/claude-bot/logs/jobs")
 DB_PATH = os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3")
 STATUS_FILE = os.environ.get("STATUS_FILE", "/srv/claude-bot/status.json")
 
+# Fix 5: DRY_RUN mode — skips git push, PR creation, and merge when set
+DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+
 # ---------------------------------------------------------------------------
 # Per-job file logger
 # ---------------------------------------------------------------------------
@@ -800,6 +803,10 @@ def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: s
         raise RuntimeError("No changes staged — nothing to commit")
     git(["commit", "-m", f"fix: {title} (#{issue_number})\n\nCloses #{issue_number}"], cwd=worktree_path)
 
+    if DRY_RUN:
+        log.info("[DRY_RUN] Would push branch %s — skipping", branch)
+        return
+
     result = subprocess.run(
         ["git", "push", "-u", "origin", branch, "--force"],
         capture_output=True, text=True, cwd=worktree_path, timeout=60,
@@ -1047,6 +1054,9 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
 
 
 def merge_pr(repo: str, pr_number: str, head_sha: str):
+    if DRY_RUN:
+        log.info("[DRY_RUN] Would merge PR #%s in %s — skipping", pr_number, repo)
+        return
     current_sha = get_pr_head_sha(repo, pr_number).lower()
     sha_norm = head_sha.lower()
     if sha_norm != current_sha:
@@ -1988,7 +1998,23 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                     WHERE id=?
                 """, (reason, row["id"]))
                 conn.commit()
-                return None
+                # Fix 2: find next eligible job instead of returning None immediately
+                row = conn.execute("""
+                    SELECT * FROM jobs
+                    WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+                      AND id != ?
+                      AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                      AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
+                    ORDER BY priority ASC, created_at ASC
+                    LIMIT 1
+                """, (row["id"],)).fetchone()
+                if not row:
+                    return None
+                # Continue claim logic with the new row — re-check repo config
+                try:
+                    repo_cfg = repo_config_for_job(row["repo"])
+                except RuntimeError:
+                    return None
         except RuntimeError:
             # repo not registered at all — block it immediately
             log.warning("Blocking job %d — repo %s not registered", row["id"], row["repo"])

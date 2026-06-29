@@ -34,8 +34,18 @@ ANTHROPIC_AUTH_TOKEN = os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
 ANTHROPIC_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/anthropic").rstrip("/")
 PORT = int(os.environ.get("FEISHU_BOT_PORT", "8767"))
 
+# Fix 3: Feishu request signature verification
+FEISHU_VERIFICATION_TOKEN = os.environ.get("FEISHU_VERIFICATION_TOKEN", "")
+FEISHU_ENCRYPT_KEY = os.environ.get("FEISHU_ENCRYPT_KEY", "")
+
+# Fix 5: DRY_RUN mode
+DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+
+# Fix 6: High-risk command keywords
+DANGEROUS_KEYWORDS = ("delete", "remove", "drop", "clear", "destroy", "wipe", "rollback", "revert", "reset")
+
 # Repo alias → full repo name
-REPO_ALIASES = {
+REPO_ALIASES: dict[str, str] = {
     "ati": "WasmAgent/agent-trust-infra",
     "agent-trust-infra": "WasmAgent/agent-trust-infra",
     "was": "WasmAgent/wasmagent",
@@ -49,11 +59,18 @@ REPO_ALIASES = {
     "sandbox": "telleroutlook/claude-bot-sandbox",
 }
 
-# Deduplicate message IDs to avoid double-processing
-_processed_message_ids: set[str] = set()
+# Deduplicate message IDs to avoid double-processing (Fix 8: now SQLite-backed)
+# _processed_message_ids kept for backwards compat (unused after Fix 8)
 
 _tenant_token: str = ""
 _token_expires: float = 0.0
+
+# Fix 1: Auth cache
+_auth_cache: dict[str, tuple[bool, float]] = {}  # open_id → (authorized, timestamp)
+AUTH_CACHE_TTL = 3600
+
+# Fix 4: Bot open_id cache
+_bot_open_id: str = ""
 
 
 def get_tenant_token() -> str:
@@ -81,7 +98,113 @@ def get_tenant_token() -> str:
         return ""
 
 
+# Fix 1: Org member auth check helper
+def _is_authorized_sender(open_id: str) -> bool:
+    """Check if the sender's open_id belongs to an authorized org member."""
+    cached = _auth_cache.get(open_id)
+    if cached and time.time() - cached[1] < AUTH_CACHE_TTL:
+        return cached[0]
+
+    token = get_tenant_token()
+    if not token:
+        return True  # fail open if can't verify
+
+    try:
+        req = urllib.request.Request(
+            f"https://open.feishu.cn/open-apis/contact/v3/users/{open_id}?user_id_type=open_id",
+            headers={"Authorization": f"Bearer {token}"}
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read())
+        # If we can get user info via tenant token, they're in our org
+        result = data.get("code", -1) == 0
+    except Exception:
+        result = True  # fail open
+
+    _auth_cache[open_id] = (result, time.time())
+    return result
+
+
+# Fix 3: Feishu event token verification
+def _verify_feishu_event(data: dict) -> bool:
+    """Verify the token in event header matches our verification token."""
+    if not FEISHU_VERIFICATION_TOKEN:
+        return True  # not configured — skip verification
+    token = data.get("header", {}).get("token", "") or data.get("token", "")
+    if token and token != FEISHU_VERIFICATION_TOKEN:
+        log.warning("Feishu event token mismatch")
+        return False
+    return True
+
+
+def _verify_lark_signature(timestamp: str, nonce: str, body: bytes, signature: str) -> bool:
+    """Verify X-Lark-Signature header for callback events."""
+    if not FEISHU_ENCRYPT_KEY:
+        return True
+    import hmac as _hmac
+    import hashlib as _hashlib
+    content = (timestamp + nonce + FEISHU_ENCRYPT_KEY).encode() + body
+    computed = _hashlib.sha256(content).hexdigest()
+    return computed == signature
+
+
+# Fix 4: Dynamic bot open_id fetch
+def get_bot_open_id() -> str:
+    """Fetch and cache the bot's own open_id via Bot API."""
+    global _bot_open_id
+    if _bot_open_id:
+        return _bot_open_id
+    token = get_tenant_token()
+    if not token:
+        return ""
+    try:
+        req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/bot/v3/info",
+            headers={"Authorization": f"Bearer {token}"}
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read())
+        _bot_open_id = data.get("bot", {}).get("open_id", "")
+        log.info("Bot open_id: %s", _bot_open_id)
+    except Exception as e:
+        log.warning("Could not fetch bot open_id: %s", e)
+    return _bot_open_id
+
+
+# Fix 6: Dangerous keyword check
+def _is_dangerous(title: str, body: str) -> bool:
+    """Return True if the title/body contain high-risk action keywords."""
+    combined = (title + " " + body).lower()
+    return any(kw in combined for kw in DANGEROUS_KEYWORDS)
+
+
+# Fix 8: SQLite-backed message dedup
+def _is_message_processed(message_id: str) -> bool:
+    """Check if we already handled this message. Uses SQLite for persistence across restarts."""
+    if not message_id:
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS processed_messages (
+                message_id TEXT PRIMARY KEY,
+                processed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Clean old entries (> 2 hours)
+        conn.execute("DELETE FROM processed_messages WHERE processed_at < datetime('now', '-2 hours')")
+        # Try to insert — fails if already exists
+        conn.execute("INSERT OR IGNORE INTO processed_messages(message_id) VALUES(?)", (message_id,))
+        changes = conn.total_changes
+        conn.commit()
+        conn.close()
+        return changes == 0  # 0 changes = already existed = already processed
+    except Exception:
+        return False  # fail open
+
+
 def gh(args: list[str]) -> tuple[bool, str]:
+    """Run gh CLI. Returns (success, output)."""
     env = os.environ.copy()
     if GH_TOKEN:
         env["GH_TOKEN"] = GH_TOKEN
@@ -95,6 +218,9 @@ def gh(args: list[str]) -> tuple[bool, str]:
 
 
 def create_issue(repo: str, title: str, body: str) -> tuple[bool, str]:
+    if DRY_RUN:
+        log.info("[DRY_RUN] Would create issue: %s — %s", repo, title)
+        return True, f"https://github.com/{repo}/issues/999 (dry-run)"
     ok, out = gh(["issue", "create", "--repo", repo,
                   "--title", title, "--label", "claude", "--body", body])
     if ok:
@@ -103,6 +229,39 @@ def create_issue(repo: str, title: str, body: str) -> tuple[bool, str]:
                 return True, line.strip()
         return True, out
     return False, out
+
+
+# Fix 6: Helper to send a card to the group chat
+def _send_card_to_group(card: dict, reply_to: str = ""):
+    """Send an interactive card to the group via Bot API."""
+    chat_id = FEISHU_CHAT_ID
+    if not chat_id:
+        log.warning("FEISHU_CHAT_ID not set — cannot send card")
+        return
+    token = get_tenant_token()
+    if not token:
+        return
+    payload = json.dumps({
+        "receive_id": chat_id,
+        "msg_type": "interactive",
+        "content": json.dumps(card, ensure_ascii=False),
+    }, ensure_ascii=False).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+            data=payload,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read())
+            if result.get("code", 0) != 0:
+                log.warning("Feishu card send error: %s", result)
+    except Exception as e:
+        log.warning("Failed to send card to group: %s", e)
 
 
 def build_patrol_card_v2(repo: str, title: str, body: str, priority: int, repo_full: str = "") -> dict:
@@ -286,24 +445,25 @@ def send_text_to_group(text: str, chat_id: str = ""):
         log.warning("Failed to send text to group: %s", e)
 
 
-def reply_message(message_id: str, text: str):
-    """Reply to a specific Feishu message."""
+def reply_message(message_id: str, text: str, thread_id: str = ""):
+    """Reply to a specific Feishu message, creating a thread."""
     token = get_tenant_token()
     payload = json.dumps({
         "msg_type": "text",
         "content": json.dumps({"text": text}),
     }).encode()
+    # Reply to original message (creates/continues thread in Feishu)
+    url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/reply"
     try:
-        req = urllib.request.Request(
-            f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/reply",
-            data=payload,
+        req = urllib.request.Request(url, data=payload,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-            method="POST",
-        )
+            method="POST")
         with urllib.request.urlopen(req, timeout=10):
             pass
     except Exception as e:
         log.warning("Failed to reply to message: %s", e)
+        # Fallback: send to group
+        send_text_to_group(text)
 
 
 def call_ai_for_command(user_text: str) -> dict:
@@ -435,6 +595,12 @@ def handle_message(event: dict, message_id: str):
     chat_id = event.get("message", {}).get("chat_id", FEISHU_CHAT_ID)
     sender = event.get("sender", {}).get("sender_id", {}).get("open_id", "")
 
+    # Fix 1: Verify sender is authorized (org member)
+    sender_open_id = event.get("sender", {}).get("sender_id", {}).get("open_id", "")
+    if sender_open_id and not _is_authorized_sender(sender_open_id):
+        reply_message(message_id, "⛔ 你没有权限使用此 Bot。", thread_id=message_id)
+        return
+
     try:
         content_obj = json.loads(msg_content)
         # Extract text, strip @mentions
@@ -467,6 +633,31 @@ def handle_message(event: dict, message_id: str):
 
         if not title:
             reply_message(message_id, "❓ 请提供任务标题，例如：\n「ati fix: 登录按钮无响应」")
+            return
+
+        # Fix 6: High-risk operation — send confirm card instead of executing immediately
+        if _is_dangerous(title, body):
+            confirm_card = {
+                "schema": "2.0",
+                "config": {"wide_screen_mode": True},
+                "header": {"title": {"tag": "plain_text", "content": "⚠️ 高风险操作确认"}, "template": "red"},
+                "body": {"direction": "vertical", "elements": [
+                    {"tag": "div", "text": {"tag": "lark_md", "content": f"检测到高风险操作，是否确认执行？\n\n**{title}**\n\n{body[:200]}"}},
+                    {"tag": "column_set", "flex_mode": "stretch", "background_style": "default", "columns": [
+                        {"tag": "column", "width": "auto", "weight": 1, "elements": [
+                            {"tag": "button", "text": {"tag": "plain_text", "content": "✅ 确认执行"},
+                             "type": "danger",
+                             "behaviors": [{"type": "callback", "value": {"action": "implement", "repo": repo, "title": title, "body": body}}]}
+                        ]},
+                        {"tag": "column", "width": "auto", "weight": 1, "elements": [
+                            {"tag": "button", "text": {"tag": "plain_text", "content": "❌ 取消"},
+                             "type": "default",
+                             "behaviors": [{"type": "callback", "value": {"action": "dismiss"}}]}
+                        ]},
+                    ]},
+                ]},
+            }
+            _send_card_to_group(confirm_card, reply_to=message_id)
             return
 
         reply_message(message_id, f"⏳ 正在创建任务：{repo}\n**{title}**")
@@ -512,10 +703,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         log.debug("POST body: %s", body[:500].decode(errors="replace"))
 
+        # Fix 3: Verify X-Lark-Signature if present
+        lark_sig = self.headers.get("X-Lark-Signature", "")
+        lark_ts = self.headers.get("X-Lark-Request-Timestamp", "")
+        lark_nonce = self.headers.get("X-Lark-Request-Nonce", "")
+        if lark_sig and not _verify_lark_signature(lark_ts, lark_nonce, body, lark_sig):
+            self.send_response(403)
+            self.end_headers()
+            return
+
         try:
             data = json.loads(body)
         except Exception:
             self.send_response(400)
+            self.end_headers()
+            return
+
+        # Fix 3: Verify event token
+        if not _verify_feishu_event(data):
+            self.send_response(403)
             self.end_headers()
             return
 
@@ -553,18 +759,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             chat_type = message.get("chat_type", "")
             mentions = message.get("mentions", [])
 
-            # Only respond if bot is @mentioned or in P2P chat
-            bot_open_id = "ou_e95df99e3bee21096643c8c64b780b68"  # from bot/v3/info
-            is_mentioned = any(m.get("id", {}).get("open_id") == bot_open_id for m in mentions)
+            # Fix 4: Dynamic bot open_id (no hardcoded value)
+            bot_open_id = get_bot_open_id()
+            is_mentioned = any(m.get("id", {}).get("open_id") == bot_open_id for m in mentions) if bot_open_id else False
             is_p2p = chat_type == "p2p"
 
-            # Deduplicate
-            if message_id and message_id not in _processed_message_ids:
-                _processed_message_ids.add(message_id)
-                # Keep set small
-                if len(_processed_message_ids) > 500:
-                    _processed_message_ids.clear()
-
+            # Fix 8: SQLite-backed dedup (persistent across restarts)
+            if not _is_message_processed(message_id):
                 if is_mentioned or is_p2p:
                     log.info("Received message id=%s (mentioned=%s p2p=%s)", message_id, is_mentioned, is_p2p)
                     # Handle asynchronously — respond to Feishu within 3s

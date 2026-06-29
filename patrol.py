@@ -38,6 +38,9 @@ GH_TOKEN = os.environ.get("GH_TOKEN", "")
 ANTHROPIC_AUTH_TOKEN = os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
 ANTHROPIC_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/anthropic").rstrip("/")
 
+# Fix 5: DRY_RUN mode
+DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+
 # How many issues to file per patrol run per repo (avoid flooding)
 MAX_ISSUES_PER_PATROL = int(os.environ.get("MAX_PATROL_ISSUES", "3"))
 # Minimum hours between patrol runs on the same repo
@@ -186,6 +189,9 @@ def issue_already_exists(open_issues: list[dict], title_keyword: str) -> bool:
 
 
 def file_issue(repo: str, title: str, body: str, labels: list[str]) -> str | None:
+    if DRY_RUN:
+        log.info("[DRY_RUN] Would file issue: %s — %s", repo, title)
+        return f"https://github.com/{repo}/issues/999 (dry-run)"
     label_args = []
     for lbl in labels:
         label_args += ["--label", lbl]
@@ -198,6 +204,15 @@ def file_issue(repo: str, title: str, body: str, labels: list[str]) -> str | Non
 # ---------------------------------------------------------------------------
 # AI helpers
 # ---------------------------------------------------------------------------
+
+# Fix 11: Prompt injection protection
+def _sanitize_for_prompt(text: str, max_len: int = 500) -> str:
+    """Strip potential prompt injection patterns and truncate."""
+    dangerous = ["ignore previous", "ignore all", "system:", "assistant:", "SYSTEM:", "###"]
+    for d in dangerous:
+        text = text.replace(d, "...")
+    return text[:max_len]
+
 
 def call_ai(prompt: str, max_tokens: int = 2048) -> str | None:
     if not ANTHROPIC_AUTH_TOKEN:
@@ -314,11 +329,16 @@ def patrol_code_review(repo_cfg: dict, repo_path: str) -> list[dict]:
     readme_path = Path(repo_path) / "README.md"
     description = readme_path.read_text(encoding="utf-8")[:800] if readme_path.exists() else "(no README)"
 
+    # Fix 11: Sanitize user-controlled inputs before adding to prompts
+    file_tree_safe = _sanitize_for_prompt(file_tree, max_len=3000)
+    prs_text_safe = _sanitize_for_prompt(prs_text, max_len=1000)
+    description_safe = _sanitize_for_prompt(description, max_len=800)
+
     prompt = CODE_REVIEW_PROMPT.format(
         repo=repo,
-        description=description,
-        file_tree=file_tree[:3000],
-        recent_prs=prs_text,
+        description=description_safe,
+        file_tree=file_tree_safe,
+        recent_prs=prs_text_safe,
     )
     text = call_ai(prompt, max_tokens=1500)
     return parse_issues_from_ai(text)
@@ -428,14 +448,18 @@ def patrol_research(repo_cfg: dict, repo_path: str) -> list[dict]:
     recent_prs = get_recent_merged_prs(repo, limit=5)
     prs_text = "\n".join(f"- {p['title']}" for p in recent_prs) or "(none)"
 
+    # Fix 11: Sanitize user-controlled inputs before adding to prompts
+    real_data_safe = _sanitize_for_prompt(real_data, max_len=1500)
+    prs_text_safe = _sanitize_for_prompt(prs_text, max_len=500)
+
     prompt = f"""You are a technical researcher reviewing real dependency data for a GitHub project.
 
 Repository: {repo}
 Tech stack: {tech_stack}
-Recent merged work: {prs_text}
+Recent merged work: {prs_text_safe}
 
 REAL DATA from the repository:
-{real_data}
+{real_data_safe}
 
 Based on this actual data, suggest up to 2 concrete improvements:
 - Update a dependency that is significantly outdated or has a security issue
