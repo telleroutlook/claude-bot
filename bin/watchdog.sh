@@ -153,6 +153,22 @@ SELECT
     find "$WATCHDOG_STATE_DIR" -name "token-report-*.done" -mtime +7 -delete 2>/dev/null || true
 fi
 
+# Daily SQLite backup
+BACKUP_DIR="/srv/claude-bot/backups"
+mkdir -p "$BACKUP_DIR"
+BACKUP_FILE="$BACKUP_DIR/db-$(date +%Y-%m-%d).sqlite3"
+if [ ! -f "$BACKUP_FILE" ] && [ -f "$DB_PATH" ]; then
+    sqlite3 "$DB_PATH" ".backup $BACKUP_FILE" 2>/dev/null && \
+        echo "$(date -u) Backup: $BACKUP_FILE" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+    # Keep last 7 backups
+    ls -t "$BACKUP_DIR"/db-*.sqlite3 2>/dev/null | tail -n +8 | xargs -r rm -f
+fi
+
+# Clean old job logs (keep 7 days)
+if [ -d "/srv/claude-bot/logs/jobs" ]; then
+    find /srv/claude-bot/logs/jobs -name "*.log" -mtime +7 -delete 2>/dev/null || true
+fi
+
 # Rotate log (keep last 500 lines)
 if [ -f "$WATCHDOG_STATE_DIR/watchdog.log" ]; then
     tail -500 "$WATCHDOG_STATE_DIR/watchdog.log" > "$WATCHDOG_STATE_DIR/watchdog.log.tmp" \

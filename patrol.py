@@ -412,13 +412,12 @@ def patrol_research(repo_cfg: dict, repo_path: str) -> list[dict]:
             real_data_lines.append("bun outdated output:\n" + r2.stdout[:1000])
 
     # GitHub Dependabot alerts
-    alerts_out = gh(["api", f"repos/{repo}/vulnerability-alerts",
-                     "--include-headers", "-H", "Accept: application/vnd.github+json"])
-    if alerts_out and "HTTP 204" not in (alerts_out or ""):
-        alerts_json = gh(["api", f"repos/{repo}/dependabot/alerts",
-                          "--jq", ".[0:5] | .[] | .security_advisory.summary + \" (\" + .dependency.package.name + \")\""])
-        if alerts_json:
-            real_data_lines.append("Dependabot alerts:\n" + alerts_json[:500])
+    alerts_json = gh([
+        "api", f"repos/{repo}/dependabot/alerts",
+        "--jq", '.[0:5] | .[] | "ALERT: " + .security_advisory.severity + " - " + .security_advisory.summary + " (" + .dependency.package.name + ")"'
+    ])
+    if alerts_json and alerts_json.strip():
+        real_data_lines.append("Dependabot security alerts:\n" + alerts_json[:800])
 
     if not real_data_lines:
         log.info("[%s] No outdated deps or security alerts found", repo)

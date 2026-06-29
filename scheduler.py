@@ -37,9 +37,33 @@ ANTHROPIC_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/
 # Minimum seconds between re-evaluating the same external discussion
 DISCUSSION_REEVAL_INTERVAL = int(os.environ.get("DISCUSSION_REEVAL_INTERVAL", "21600"))  # 6h
 
-# Membership cache: {(org, login): (is_member: bool, timestamp: float)}
-_member_cache: dict = {}
+# Membership cache: {"org/login": (is_member: bool, timestamp: float)}
+MEMBER_CACHE_FILE = os.environ.get("MEMBER_CACHE_FILE", "/srv/claude-bot/member-cache.json")
 MEMBER_CACHE_TTL = 3600  # 1 hour
+
+
+def _load_member_cache() -> dict:
+    try:
+        if Path(MEMBER_CACHE_FILE).exists():
+            with open(MEMBER_CACHE_FILE, encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+
+def _save_member_cache(cache: dict):
+    try:
+        # Only save entries not yet expired
+        now = time.time()
+        fresh = {k: v for k, v in cache.items() if now - v[1] < MEMBER_CACHE_TTL}
+        with open(MEMBER_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(fresh, f)
+    except Exception:
+        pass
+
+
+_member_cache: dict = _load_member_cache()
 
 # Tracks repos that need dep reanalysis (populated on new jobs or recent merges)
 _repos_needing_dep_reanalysis: set[str] = set()
@@ -231,7 +255,7 @@ def gh(args: list[str], capture: bool = True, check: bool = False) -> str | None
 def gh_issue_list(repo: str, label: str) -> list[dict]:
     out = gh([
         "issue", "list", "--repo", repo, "--label", label,
-        "--state", "open", "--json", "number,title,body,labels,author",
+        "--state", "open", "--json", "number,title,body,labels,author,createdAt",
         "--limit", "50",
     ])
     if not out:
@@ -297,7 +321,7 @@ def org_from_repo(repo: str) -> str:
 
 def is_org_member(org: str, login: str) -> bool:
     """Check if login is a member of the org. Fails open (returns True) on API errors."""
-    cache_key = (org, login)
+    cache_key = f"{org}/{login}"
     cached = _member_cache.get(cache_key)
     if cached:
         result, ts = cached
@@ -320,6 +344,7 @@ def is_org_member(org: str, login: str) -> bool:
         is_member = True
 
     _member_cache[cache_key] = (is_member, time.time())
+    _save_member_cache(_member_cache)
     log.debug("Membership %s/%s: %s", org, login, is_member)
     return is_member
 
@@ -749,12 +774,13 @@ def process_external_discussions(conn: sqlite3.Connection, new_external_ids: set
         body = row["body"] or ""
         discussion_state = row["discussion_state"]
 
-        # Auto-close discussions stale for > 30 days
-        created_at = row.get("created_at") or ""
-        if created_at:
-            try:
-                created_ts = time.mktime(time.strptime(created_at[:19], "%Y-%m-%d %H:%M:%S"))
-                if now_ts - created_ts > 30 * 86400:
+        # Auto-close discussions stale for > 30 days (use GitHub issue createdAt, not DB created_at)
+        try:
+            issue_data = gh(["issue", "view", str(issue_number), "--repo", repo,
+                             "--json", "createdAt", "--jq", ".createdAt"])
+            if issue_data:
+                issue_ts = time.mktime(time.strptime(issue_data.strip()[:19], "%Y-%m-%dT%H:%M:%S"))
+                if now_ts - issue_ts > 30 * 86400:
                     close_comment = (
                         "This issue has been open for 30 days without reaching a conclusion. "
                         "Closing automatically. Feel free to reopen with additional context."
@@ -768,8 +794,8 @@ def process_external_discussions(conn: sqlite3.Connection, new_external_ids: set
                     conn.commit()
                     log.info("Auto-closed stale discussion: %s#%d", repo, issue_number)
                     continue
-            except Exception:
-                pass
+        except Exception:
+            pass
 
         # --- Step 1: Post initial response for brand-new external issues ---
         if discussion_state is None or job_id in new_external_ids:
@@ -958,6 +984,9 @@ def upsert_job(conn: sqlite3.Connection, repo: str, issue: dict,
         if existing["state"] in ("merged", "max_retry_exceeded", "provider_blocked", "blocked"):
             log.debug("Skipping issue #%d in terminal state %s", number, existing["state"])
             return None
+        # Any other existing state (pending, fixing, running, reviewing, merging,
+        # discussion, remote_ci_waiting, pr_created, remote_ci_failed, review_failed,
+        # rate_limit_paused, quota_exhausted) — just update metadata, do not re-insert
         conn.execute("""
             UPDATE jobs
             SET title=?, body=?, labels_json=?,
@@ -1119,6 +1148,16 @@ def scheduler_loop():
 
             # Advance external discussion state machines
             process_external_discussions(conn, new_external_ids)
+
+            # Update priority for existing pending jobs if priority:critical label was added
+            conn.execute("""
+                UPDATE jobs SET priority=1, priority_reason='priority:critical label',
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+                  AND labels_json LIKE '%priority:critical%'
+                  AND priority > 1
+            """)
+            conn.commit()
 
             # Log execution queue with dependency info
             queue = conn.execute("""

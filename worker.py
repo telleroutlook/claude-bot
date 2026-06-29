@@ -64,6 +64,7 @@ signal.signal(signal.SIGHUP, _handle_sigterm)
 LOG_DIR = os.environ.get("LOG_DIR", "/srv/claude-bot/logs/jobs")
 
 DB_PATH = os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3")
+STATUS_FILE = os.environ.get("STATUS_FILE", "/srv/claude-bot/status.json")
 
 # ---------------------------------------------------------------------------
 # Per-job file logger
@@ -154,6 +155,37 @@ def open_db() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
+
+
+def write_status(conn: sqlite3.Connection):
+    """Write a machine-readable status file for external monitoring."""
+    try:
+        stats = conn.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM jobs WHERE state='merged') as merged,
+                (SELECT COUNT(*) FROM jobs WHERE state='max_retry_exceeded') as failed,
+                (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')) as pending,
+                (SELECT COUNT(*) FROM jobs WHERE state='running') as running,
+                (SELECT COALESCE(SUM(token_input),0) FROM jobs) as total_token_input,
+                (SELECT COALESCE(SUM(token_output),0) FROM jobs) as total_token_output
+        """).fetchone()
+        running_job = conn.execute("""
+            SELECT repo, issue_number, stage, substr(title,1,60) as title
+            FROM jobs WHERE state='running' LIMIT 1
+        """).fetchone()
+        status = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "merged": stats["merged"],
+            "failed": stats["failed"],
+            "pending": stats["pending"],
+            "running": stats["running"],
+            "total_tokens": stats["total_token_input"] + stats["total_token_output"],
+            "current_job": dict(running_job) if running_job else None,
+        }
+        with open(STATUS_FILE, "w", encoding="utf-8") as f:
+            json.dump(status, f, indent=2)
+    except Exception as e:
+        log.debug("Could not write status file: %s", e)
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +565,7 @@ def run_claude(
     repo_cfg: dict,
     job: sqlite3.Row,
     enable_ultracode: bool = False,
+    timeout_secs: int = 2700,
 ) -> tuple[bool, str, int, int]:
     """Run claude -p and return (success, output_text, token_input, token_output)."""
 
@@ -579,7 +612,7 @@ def run_claude(
             env=env,
             capture_output=True,
             text=True,
-            timeout=3000,
+            timeout=timeout_secs,
         )
         output = result.stdout + result.stderr
 
@@ -622,7 +655,7 @@ def run_claude(
         return True, output, token_input, token_output
 
     except subprocess.TimeoutExpired:
-        log.error("Claude timed out after 3000s")
+        log.error("Claude timed out after %ds", timeout_secs)
         return False, "timeout", 0, 0
 
 
@@ -686,13 +719,22 @@ def gh(args: list[str], capture: bool = True, check: bool = True) -> str | None:
     return result.stdout.strip() if capture else None
 
 
+def is_issue_still_open(repo: str, issue_number: int) -> bool:
+    """Return True if the issue is still open (or if we can't determine). Fails open."""
+    out = gh(["issue", "view", str(issue_number), "--repo", repo,
+              "--json", "state", "--jq", ".state"], check=False)
+    if out and out.strip().upper() == "CLOSED":
+        return False
+    return True  # fail open
+
+
 def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: str, base_branch: str = "main"):
     git(["add", "-A"], cwd=worktree_path)
     diff = git(["diff", "--cached", "--stat"], cwd=worktree_path)
     if not diff.strip():
         raise RuntimeError("No changes staged — nothing to commit")
     git(["commit", "-m", f"fix: {title} (#{issue_number})"], cwd=worktree_path)
-    # Try push; if rejected due to upstream changes, rebase and retry once
+
     result = subprocess.run(
         ["git", "push", "-u", "origin", branch, "--force"],
         capture_output=True, text=True, cwd=worktree_path, timeout=60,
@@ -700,7 +742,17 @@ def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: s
     if result.returncode != 0:
         log.warning("Push failed, attempting rebase: %s", result.stderr.strip()[:200])
         git(["fetch", "origin"], cwd=worktree_path, check=False)
-        git(["rebase", f"origin/{base_branch}"], cwd=worktree_path, check=False)
+        rebase_result = subprocess.run(
+            ["git", "rebase", f"origin/{base_branch}"],
+            capture_output=True, text=True, cwd=worktree_path, timeout=60,
+        )
+        if rebase_result.returncode != 0:
+            # Rebase conflict — abort and raise for caller to handle
+            git(["rebase", "--abort"], cwd=worktree_path, check=False)
+            raise RuntimeError(
+                f"Rebase conflict on {branch} against origin/{base_branch}. "
+                f"Rebase output: {rebase_result.stderr.strip()[:300]}"
+            )
         git(["push", "-u", "origin", branch, "--force"], cwd=worktree_path)
     log.info("Pushed branch %s", branch)
 
@@ -1230,6 +1282,9 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         mark_max_retry(conn, job_id, "hard_timeout",
                        f"Job exceeded {JOB_HARD_TIMEOUT_SECS}s hard limit before step 2")
         return
+    if not is_issue_still_open(repo, issue_number):
+        mark_blocked(conn, job_id, f"Issue #{issue_number} was closed before implementation started")
+        return
     conn.execute("UPDATE jobs SET stage='implementing', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
     conn.commit()
 
@@ -1280,6 +1335,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         repo_cfg=repo_cfg,
         job=job,
         enable_ultracode=enable_ultracode,
+        timeout_secs=max(300, JOB_HARD_TIMEOUT_SECS - int(time.time() - job_start_time)),
     )
     total_tok_in += tok_in
     total_tok_out += tok_out
@@ -1346,6 +1402,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             max_turns=20,
             repo_cfg=repo_cfg,
             job=job,
+            timeout_secs=max(300, JOB_HARD_TIMEOUT_SECS - int(time.time() - job_start_time)),
         )
         total_tok_in += tok_in
         total_tok_out += tok_out
@@ -1385,6 +1442,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     except RuntimeError as e:
         if "No changes staged" in str(e):
             mark_blocked(conn, job_id, "No changes produced by Claude")
+            return
+        if "Rebase conflict" in str(e):
+            log.warning("Rebase conflict on push, scheduling retry: %s", str(e)[:200])
+            mark_failed(conn, job_id, str(e)[:2000])
             return
         raise
 
@@ -1452,6 +1513,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             max_turns=20,
             repo_cfg=repo_cfg,
             job=job,
+            timeout_secs=max(300, JOB_HARD_TIMEOUT_SECS - int(time.time() - job_start_time)),
         )
         total_tok_in += tok_in
         total_tok_out += tok_out
@@ -1465,6 +1527,9 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     if time.time() - job_start_time > JOB_HARD_TIMEOUT_SECS:
         mark_max_retry(conn, job_id, "hard_timeout",
                        f"Job exceeded {JOB_HARD_TIMEOUT_SECS}s hard limit before step 7")
+        return
+    if not is_issue_still_open(repo, issue_number):
+        mark_blocked(conn, job_id, f"Issue #{issue_number} was closed before review/merge")
         return
     conn.execute("UPDATE jobs SET state='reviewing', stage='reviewing', updated_at=CURRENT_TIMESTAMP WHERE id=?",
                  (job_id,))
@@ -1621,10 +1686,12 @@ def mark_max_retry(conn: sqlite3.Connection, job_id: int, stage: str, reason: st
             log.warning("Could not remove worktree on max_retry: %s", e)
 
     # Unblock downstream jobs that were waiting on this job
-    dep_rows = conn.execute(
-        "SELECT id, depends_on_jobs FROM jobs WHERE depends_on_jobs LIKE ?",
-        (f"%{job_id}%",)
-    ).fetchall()
+    dep_rows = conn.execute("""
+        SELECT id, depends_on_jobs FROM jobs
+        WHERE EXISTS (
+            SELECT 1 FROM json_each(jobs.depends_on_jobs) WHERE value = ?
+        )
+    """, (job_id,)).fetchall()
     for dep_row in dep_rows:
         try:
             deps = json.loads(dep_row["depends_on_jobs"] or "[]")
@@ -1774,13 +1841,18 @@ def worker_loop(worker_id: str):
     conn = open_db()
     log.info("Worker %s started. DB=%s", worker_id, DB_PATH)
 
+    idle_cycles = 0
     while not _shutdown_requested:
         try:
             job = claim_job(conn, worker_id)
             if job is None:
+                idle_cycles += 1
+                if idle_cycles % 4 == 0:  # every 4*15s = 1 minute
+                    write_status(conn)
                 time.sleep(15)
                 continue
 
+            idle_cycles = 0
             log.info("Claimed job %d (%s#%d)", job["id"], job["repo"], job["issue_number"])
             _current_job_id = job["id"]   # register for SIGTERM handler
             log_path = open_job_log(job["id"], job["repo"], job["issue_number"])
@@ -1799,6 +1871,7 @@ def worker_loop(worker_id: str):
             finally:
                 close_job_log()
                 _current_job_id = None   # clear after job completes
+                write_status(conn)
 
         except Exception:
             log.exception("Worker loop error")
