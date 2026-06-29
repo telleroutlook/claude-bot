@@ -4,10 +4,13 @@ Database helpers — schema, migrations, open_db(), write_status().
 Used by both scheduler.py and worker.py.
 """
 
+import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
+import time
 import yaml
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,14 +20,20 @@ log = logging.getLogger("db")
 STATUS_FILE = os.environ.get("STATUS_FILE", "/srv/claude-bot/status.json")
 DB_PATH = os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3")
 
+# Directory holding <NNN>_<name>.sql migration files (issue #8).
+MIGRATIONS_DIR = os.environ.get(
+    "MIGRATIONS_DIR", str(Path(__file__).resolve().parent / "migrations")
+)
+# Audit log for every migration run/skip (version, filename, checksum, duration).
+MIGRATION_LOG_FILE = os.environ.get(
+    "MIGRATION_LOG_FILE", "/srv/claude-bot/watchdog/migration.log"
+)
+
 # ---------------------------------------------------------------------------
 # Schema
 # ---------------------------------------------------------------------------
 
 SCHEMA = """
-PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=5000;
-
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
 
@@ -34,6 +43,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   title TEXT NOT NULL,
   body TEXT DEFAULT '',
   labels_json TEXT DEFAULT '[]',
+  depends_on_jobs TEXT DEFAULT '[]',
 
   author_login TEXT DEFAULT '',
   author_is_member INTEGER DEFAULT 1,
@@ -71,6 +81,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   last_provider_error_message TEXT,
   provider_retry_count INTEGER NOT NULL DEFAULT 0,
   rate_limit_count INTEGER NOT NULL DEFAULT 0,
+  token_input INTEGER NOT NULL DEFAULT 0,
+  token_output INTEGER NOT NULL DEFAULT 0,
 
   lease_owner TEXT,
   lease_expires_at TEXT,
@@ -93,6 +105,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_issue      ON jobs(repo, issue_number);
 CREATE INDEX IF NOT EXISTS idx_jobs_claim      ON jobs(state, priority, created_at, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease      ON jobs(state, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_provider   ON jobs(provider, model_tier, state);
+CREATE INDEX IF NOT EXISTS idx_jobs_discussion ON jobs(author_is_member, discussion_state, discussion_last_checked_at);
 
 CREATE TABLE IF NOT EXISTS provider_account_state (
   provider TEXT PRIMARY KEY,
@@ -206,24 +219,272 @@ MIGRATIONS = [
     "ALTER TABLE jobs ADD COLUMN last_crash_at TEXT",
 ]
 
+# Legacy ad-hoc migrations (superseded by the file-based framework in
+# migrations/, kept only so the names above remain importable). open_db() no
+# longer executes this list — run_migrations() is the single source of truth.
+
+
+# ---------------------------------------------------------------------------
+# File-based migration framework (issue #8)
+# ---------------------------------------------------------------------------
+
+class MigrationError(Exception):
+    """Raised when a migration cannot be applied safely (failed, or immutable)."""
+
+
+# <version>_<name>.sql — version is a zero-padded integer, sorted numerically.
+_MIGRATION_FILENAME_RE = re.compile(r"^(\d+)[-_].+\.sql$")
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone() is not None
+
+
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return column in [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
+
+
+def _discover_migrations(migrations_dir) -> list[tuple[int, str, Path]]:
+    """Return [(version, filename, path), ...] sorted by version ascending."""
+    d = Path(migrations_dir)
+    if not d.is_dir():
+        return []
+    found = []
+    for p in sorted(d.iterdir()):
+        if not p.is_file() or not p.name.endswith(".sql"):
+            continue
+        m = _MIGRATION_FILENAME_RE.match(p.name)
+        if m:
+            found.append((int(m.group(1)), p.name, p))
+    found.sort(key=lambda t: t[0])
+    return found
+
+
+def _append_migration_log(line: str) -> None:
+    """Best-effort append to the migration audit log (never raises)."""
+    try:
+        Path(MIGRATION_LOG_FILE).parent.mkdir(parents=True, exist_ok=True)
+        with open(MIGRATION_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line.rstrip("\n") + "\n")
+    except Exception as e:  # pragma: no cover - logging must never break startup
+        log.debug("Could not write migration log: %s", e)
+
+
+def _effect_already_present(conn: sqlite3.Connection, sql: str) -> bool:
+    """Detect whether a non-idempotent migration's effect is already in the DB.
+
+    Used to ADOPT a pre-framework legacy database: if every ``ALTER TABLE <t>
+    ADD COLUMN <c>`` in the migration already has its column present, the
+    migration is recorded as applied without re-running its (non-idempotent)
+    SQL. Returns False for idempotent migrations (e.g. CREATE TABLE IF NOT
+    EXISTS), which are always safe to run normally.
+    """
+    pairs = re.findall(
+        r'ALTER\s+TABLE\s+"?(\w+)"?\s+ADD\s+COLUMN\s+"?(\w+)"?',
+        sql, re.IGNORECASE,
+    )
+    if not pairs:
+        return False
+    return all(_column_exists(conn, tbl, col) for tbl, col in pairs)
+
+
+# Transaction-control keywords that may appear inside a migration file. They are
+# stripped before execution because run_migrations manages the wrapping
+# transaction itself (see _split_sql_statements / run_migrations).
+_TX_CONTROL_KEYWORDS = frozenset(
+    {"BEGIN", "COMMIT", "ROLLBACK", "END", "START", "SAVEPOINT", "RELEASE"}
+)
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split a migration script into individual SQL statements.
+
+    Strips ``--`` line comments, ``/* */`` block comments, and bare
+    transaction-control statements (BEGIN/COMMIT/ROLLBACK/...). Statements are
+    split on ``;`` while respecting single-quoted string literals, so a
+    semicolon inside a string value never triggers a split.
+
+    Transaction control is stripped because run_migrations wraps every pending
+    migration in a single managed transaction: the migration's DDL and its
+    schema_migrations row commit atomically, and a failure can be rolled back
+    for real. Using Connection.executescript() instead would issue an implicit
+    COMMIT before running the script — defeating rollback and letting a
+    half-applied migration escape the surrounding transaction.
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    in_str = False
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if not in_str and ch == "-" and nxt == "-":
+            end = sql.find("\n", i)
+            i = n if end == -1 else end + 1
+            continue
+        if not in_str and ch == "/" and nxt == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == "'":
+            in_str = not in_str
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";" and not in_str:
+            stmt = "".join(buf).strip()
+            if stmt:
+                first = stmt.split(None, 1)[0].upper()
+                if first not in _TX_CONTROL_KEYWORDS:
+                    statements.append(stmt)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    stmt = "".join(buf).strip()
+    if stmt:
+        first = stmt.split(None, 1)[0].upper()
+        if first not in _TX_CONTROL_KEYWORDS:
+            statements.append(stmt)
+    return statements
+
+
+def run_migrations(conn, migrations_dir=None) -> None:
+    """Apply SQL migration files in order, recording SHA256 checksums.
+
+    - Creates the ``schema_migrations`` bookkeeping table
+      (version INTEGER PRIMARY KEY, applied_at TEXT, checksum TEXT).
+    - Applies every migration whose version is greater than the highest
+      recorded, in ascending version order. Each migration file is wrapped in
+      its own BEGIN; ... COMMIT; transaction.
+    - Records a SHA256 checksum of each applied file's contents.
+    - Aborts with a clear error if an already-applied migration's checksum
+      changed — migrations are immutable.
+    - Idempotent: re-running against an up-to-date DB is a no-op.
+    - A failed migration is rolled back (no partial state).
+    - A pre-framework legacy DB (tables present, no recorded migrations) is
+      adopted: migrations whose effects are already present are recorded
+      without being re-applied.
+    """
+    if migrations_dir is None:
+        migrations_dir = MIGRATIONS_DIR
+    migrations_dir = Path(migrations_dir)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            checksum TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+
+    applied = {
+        int(row["version"]): row["checksum"]
+        for row in conn.execute("SELECT version, checksum FROM schema_migrations")
+    }
+
+    files = _discover_migrations(migrations_dir)
+    if not files:
+        log.warning("run_migrations: no migration files found in %s", migrations_dir)
+        return
+
+    for version, filename, path in files:
+        sql = path.read_text(encoding="utf-8")
+        checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+
+        # Already applied — verify the checksum is unchanged (immutable).
+        if version in applied:
+            if applied[version] != checksum:
+                _append_migration_log(
+                    f"{datetime.now(timezone.utc).isoformat()} "
+                    f"version={version} file={filename} status=CORRUPTED "
+                    f"recorded={applied[version]} actual={checksum}"
+                )
+                raise MigrationError(
+                    f"Migration {filename} (version {version}) checksum changed "
+                    f"after it was applied — migrations are immutable. Restore "
+                    f"the original file or add a new migration instead."
+                )
+            _append_migration_log(
+                f"{datetime.now(timezone.utc).isoformat()} "
+                f"version={version} file={filename} checksum={checksum} "
+                f"status=SKIPPED duration_ms=0"
+            )
+            continue
+
+        # Legacy adoption: a pre-framework DB may already contain the columns
+        # an ADD COLUMN migration would introduce. Record without re-running.
+        if _effect_already_present(conn, sql):
+            conn.execute(
+                "INSERT INTO schema_migrations(version, checksum) VALUES (?, ?)",
+                (version, checksum),
+            )
+            conn.commit()
+            _append_migration_log(
+                f"{datetime.now(timezone.utc).isoformat()} "
+                f"version={version} file={filename} checksum={checksum} "
+                f"status=ADOPTED duration_ms=0"
+            )
+            log.info("Migration %s adopted (effect already present)", filename)
+            continue
+
+        # Apply the migration inside our own managed transaction. The file's
+        # own BEGIN/COMMIT were stripped by _split_sql_statements() so that we,
+        # not the script, own the transaction. We open it explicitly and run
+        # each statement with conn.execute(): Connection.executescript() issues
+        # an implicit COMMIT before running, which would defeat conn.rollback()
+        # below and let a half-applied migration escape the transaction. The
+        # explicit BEGIN is also required because Python's sqlite3 module does
+        # not auto-wrap DDL (CREATE/ALTER) in a transaction, so the migration's
+        # DDL and the schema_migrations insert must share a transaction we open.
+        started = time.monotonic()
+        try:
+            conn.execute("BEGIN")
+            for stmt in _split_sql_statements(sql):
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT INTO schema_migrations(version, checksum) VALUES (?, ?)",
+                (version, checksum),
+            )
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            duration_ms = int((time.monotonic() - started) * 1000)
+            _append_migration_log(
+                f"{datetime.now(timezone.utc).isoformat()} "
+                f"version={version} file={filename} checksum={checksum} "
+                f"status=FAILED duration_ms={duration_ms} error={e!r}"
+            )
+            log.error("Migration %s FAILED (rolled back): %s", filename, e)
+            raise MigrationError(
+                f"Migration {filename} (version {version}) failed and was "
+                f"rolled back — no partial state: {e}"
+            ) from e
+        duration_ms = int((time.monotonic() - started) * 1000)
+        _append_migration_log(
+            f"{datetime.now(timezone.utc).isoformat()} "
+            f"version={version} file={filename} checksum={checksum} "
+            f"status=APPLIED duration_ms={duration_ms}"
+        )
+        log.info("Migration %s applied (v%d, %dms)", filename, version, duration_ms)
+
 
 def open_db() -> sqlite3.Connection:
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
-    for migration in MIGRATIONS:
-        try:
-            conn.execute(migration)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass
-    # Create discussion index after columns are guaranteed to exist
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_jobs_discussion
-        ON jobs(author_is_member, discussion_state, discussion_last_checked_at)
-    """)
-    conn.commit()
+    # Connection-level pragmas must run outside any transaction (before
+    # run_migrations opens its first BEGIN).
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    # Schema is managed by the file-based migration framework (issue #8).
+    # Every caller of open_db() (worker, scheduler, tests) thus runs the
+    # migrations at startup.
+    run_migrations(conn)
     return conn
 
 
