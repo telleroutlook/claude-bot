@@ -61,6 +61,26 @@ def _handle_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, _handle_sigterm)
 signal.signal(signal.SIGHUP, _handle_sigterm)
 
+MIN_CLAUDE_VERSION = (2, 1, 181)
+
+
+def check_claude_version():
+    try:
+        result = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=10)
+        # Output: "2.1.195 (Claude Code)"
+        m = re.match(r"(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+        if m:
+            ver = tuple(int(x) for x in m.groups())
+            if ver < MIN_CLAUDE_VERSION:
+                log.warning("Claude Code version %s < minimum %s — bot may behave unexpectedly",
+                            ".".join(str(v) for v in ver),
+                            ".".join(str(v) for v in MIN_CLAUDE_VERSION))
+            else:
+                log.info("Claude Code version %s ✓", ".".join(str(v) for v in ver))
+    except Exception as e:
+        log.warning("Could not check Claude Code version: %s", e)
+
+
 LOG_DIR = os.environ.get("LOG_DIR", "/srv/claude-bot/logs/jobs")
 
 DB_PATH = os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3")
@@ -126,6 +146,8 @@ JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 
 HIGH_COST_PAUSE_WINDOW = os.environ.get("HIGH_COST_TASK_PAUSE_WINDOW_JST", "15:00-19:00")
 
 WORKER_ID = "1"  # overridden by CLI arg
+_rate_limit_recovery_time: float = 0.0
+_RATE_LIMIT_RECOVERY_DELAY = 30  # seconds to wait between jobs after rate limit recovery
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +316,8 @@ def provider_gate_allows_claim(conn: sqlite3.Connection, provider: str, model_ti
             """, (provider,))
             conn.commit()
             log.info("Provider account %s recovered from pause", provider)
+            global _rate_limit_recovery_time
+            _rate_limit_recovery_time = time.time()
         else:
             return False
 
@@ -1144,6 +1168,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
     """, (job_id,))
     conn.commit()
     record_provider_success(conn, "zai-glm")
+    record_repo_success(conn, repo)
     log.info("Job %d merged: %s#%d", job_id, repo, issue_number)
 
     # Verify main is still healthy
@@ -1456,6 +1481,15 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     pr_number = create_or_update_pr(repo, base_branch, branch, title, issue_number, test_cmd_str)
     head_sha = get_pr_head_sha(repo, pr_number)
 
+    # Post progress comment to the original issue
+    try:
+        pr_url = f"https://github.com/{repo}/pull/{pr_number}"
+        gh(["issue", "comment", str(issue_number), "--repo", repo,
+            "--body", f"🔧 Working on this — PR #{pr_number} created: {pr_url}"],
+           check=False)
+    except Exception:
+        pass
+
     conn.execute("""
         UPDATE jobs SET state='pr_created', stage='pr_created',
             pr_number=?, pr_head_sha=?, updated_at=CURRENT_TIMESTAMP
@@ -1685,6 +1719,9 @@ def mark_max_retry(conn: sqlite3.Connection, job_id: int, stage: str, reason: st
         except Exception as e:
             log.warning("Could not remove worktree on max_retry: %s", e)
 
+    if row:
+        record_repo_failure(conn, row["repo"], reason[:200])
+
     # Unblock downstream jobs that were waiting on this job
     dep_rows = conn.execute("""
         SELECT id, depends_on_jobs FROM jobs
@@ -1758,8 +1795,77 @@ def dependencies_satisfied(conn: sqlite3.Connection, job_id: int) -> tuple[bool,
     return len(blocking) == 0, blocking
 
 
+# ---------------------------------------------------------------------------
+# Per-repo circuit breaker
+# ---------------------------------------------------------------------------
+
+REPO_CIRCUIT_BREAKER_THRESHOLD = int(os.environ.get("REPO_CIRCUIT_BREAKER_THRESHOLD", "3"))
+REPO_CIRCUIT_BREAKER_PAUSE_HOURS = int(os.environ.get("REPO_CIRCUIT_BREAKER_PAUSE_HOURS", "24"))
+
+
+def repo_circuit_open(conn: sqlite3.Connection, repo: str) -> bool:
+    """Return True if this repo is currently circuit-broken (paused)."""
+    row = conn.execute(
+        "SELECT paused_until FROM repo_circuit_breaker WHERE repo=?", (repo,)
+    ).fetchone()
+    if not row or not row["paused_until"]:
+        return False
+    if row["paused_until"] > datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"):
+        return True
+    # Expired — clear it
+    conn.execute("UPDATE repo_circuit_breaker SET paused_until=NULL, consecutive_failures=0, updated_at=CURRENT_TIMESTAMP WHERE repo=?", (repo,))
+    conn.commit()
+    return False
+
+
+def record_repo_failure(conn: sqlite3.Connection, repo: str, reason: str):
+    from datetime import timedelta
+    conn.execute("""
+        INSERT INTO repo_circuit_breaker(repo, consecutive_failures, last_failure_reason, updated_at)
+        VALUES(?, 1, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(repo) DO UPDATE SET
+          consecutive_failures=consecutive_failures+1,
+          last_failure_reason=excluded.last_failure_reason,
+          updated_at=CURRENT_TIMESTAMP
+    """, (repo, reason[:200]))
+    conn.commit()
+    row = conn.execute("SELECT consecutive_failures FROM repo_circuit_breaker WHERE repo=?", (repo,)).fetchone()
+    if row and row["consecutive_failures"] >= REPO_CIRCUIT_BREAKER_THRESHOLD:
+        paused_until = (datetime.now(timezone.utc) + timedelta(hours=REPO_CIRCUIT_BREAKER_PAUSE_HOURS)).strftime("%Y-%m-%dT%H:%M:%S")
+        conn.execute("""
+            UPDATE repo_circuit_breaker SET paused_until=?, updated_at=CURRENT_TIMESTAMP WHERE repo=?
+        """, (paused_until, repo))
+        conn.commit()
+        log.warning("Repo circuit breaker OPEN for %s — paused until %s", repo, paused_until)
+        # Post GitHub issue alert
+        try:
+            gh(["issue", "create", "--repo", repo,
+                "--title", f"bot: repo circuit breaker triggered — paused for {REPO_CIRCUIT_BREAKER_PAUSE_HOURS}h",
+                "--body", f"The bot has seen {REPO_CIRCUIT_BREAKER_THRESHOLD} consecutive failures on this repo.\n\nLast failure: {reason}\n\nThe bot will resume after {paused_until} UTC.",
+                "--label", "bug"], check=False)
+        except Exception:
+            pass
+
+
+def record_repo_success(conn: sqlite3.Connection, repo: str):
+    conn.execute("""
+        INSERT INTO repo_circuit_breaker(repo, consecutive_failures, updated_at)
+        VALUES(?, 0, CURRENT_TIMESTAMP)
+        ON CONFLICT(repo) DO UPDATE SET consecutive_failures=0, paused_until=NULL, updated_at=CURRENT_TIMESTAMP
+    """, (repo,))
+    conn.commit()
+
+
 def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
     provider = "zai-glm"
+
+    global _rate_limit_recovery_time
+    if _rate_limit_recovery_time > 0:
+        elapsed = time.time() - _rate_limit_recovery_time
+        if elapsed < _RATE_LIMIT_RECOVERY_DELAY:
+            time.sleep(_RATE_LIMIT_RECOVERY_DELAY - elapsed)
+        else:
+            _rate_limit_recovery_time = 0.0
 
     with conn:
         row = conn.execute("""
@@ -1794,6 +1900,23 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                 return None
         except Exception:
             pass  # repo not registered — let execute_job handle it
+
+        # Repo circuit breaker gate
+        if repo_circuit_open(conn, row["repo"]):
+            log.info("Skipping job %d — repo %s circuit breaker is open", row["id"], row["repo"])
+            row2 = conn.execute("""
+                SELECT j.* FROM jobs j
+                WHERE j.state IN ('pending','fixing','remote_ci_failed','review_failed')
+                  AND (j.next_retry_at IS NULL OR j.next_retry_at <= datetime('now'))
+                  AND (j.lease_expires_at IS NULL OR j.lease_expires_at < datetime('now'))
+                  AND j.repo != ?
+                  AND NOT EXISTS (SELECT 1 FROM json_each(j.depends_on_jobs) d
+                                  JOIN jobs dep ON dep.id=d.value WHERE dep.state != 'merged')
+                ORDER BY j.priority ASC, j.created_at ASC LIMIT 1
+            """, (row["repo"],)).fetchone()
+            if not row2:
+                return None
+            row = row2
 
         # Dependency gate: skip if blocking deps not yet merged
         satisfied, blocking = dependencies_satisfied(conn, row["id"])
@@ -1857,6 +1980,7 @@ def worker_loop(worker_id: str):
     _current_db_path = DB_PATH
     conn = open_db()
     log.info("Worker %s started. DB=%s", worker_id, DB_PATH)
+    check_claude_version()
 
     idle_cycles = 0
     while not _shutdown_requested:

@@ -182,6 +182,14 @@ VALUES
   ('zai-glm', 'docs',   'haiku',  'glm-4.7',     1),
   ('zai-glm', 'normal', 'sonnet', 'glm-4.7',     1),
   ('zai-glm', 'hard',   'opus',   'glm-5.2[1m]', 1);
+
+CREATE TABLE IF NOT EXISTS repo_circuit_breaker (
+  repo TEXT PRIMARY KEY,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  paused_until TEXT,
+  last_failure_reason TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 MIGRATIONS = [
@@ -1092,6 +1100,7 @@ def scheduler_loop():
             repos = load_repos_yml()
             new_member_jobs: list[dict] = []
             new_external_ids: set[int] = set()
+            new_jobs_per_repo: dict[str, int] = {}
 
             for repo_cfg in repos:
                 repo = repo_cfg["repo"]
@@ -1118,6 +1127,11 @@ def scheduler_loop():
                                     "body": issue.get("body") or "",
                                     "labels": labels, "model_tier": model_tier,
                                 })
+                                # Fix 10: track new jobs per repo for first-batch dep analysis
+                                repo_count = new_jobs_per_repo.get(repo, 0) + 1
+                                new_jobs_per_repo[repo] = repo_count
+                                if repo_count >= 2:
+                                    _repos_needing_dep_reanalysis.add(repo)
                             else:
                                 new_external_ids.add(job_id)
                 except Exception:
@@ -1192,7 +1206,16 @@ def scheduler_loop():
         except Exception:
             log.exception("Scheduler loop error")
 
-        time.sleep(POLL_INTERVAL)
+        # Check for webhook trigger (immediate poll request)
+        trigger = Path("/srv/claude-bot/scheduler-trigger")
+        if trigger.exists():
+            try:
+                trigger.unlink()
+            except Exception:
+                pass
+            log.info("Webhook trigger detected — polling immediately")
+        else:
+            time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":

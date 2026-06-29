@@ -556,6 +556,17 @@ def run_patrol(repo_cfg: dict):
 
     # Run all three patrols
     open_issues = get_open_issues(repo)
+
+    # Skip if too many patrol issues already open to avoid flooding
+    open_patrol_issues = [i for i in open_issues if any(
+        lbl.get("name") == "patrol" for lbl in i.get("labels", [])
+    )]
+    if len(open_patrol_issues) >= 10:
+        log.info("[%s] %d patrol issues already open — skipping patrol to avoid flooding",
+                 repo, len(open_patrol_issues))
+        mark_patrolled(repo)
+        return
+
     all_suggestions: list[dict] = []
 
     for patrol_fn in (patrol_code_review, patrol_research, patrol_iteration):

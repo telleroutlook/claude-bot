@@ -153,6 +153,34 @@ SELECT
     find "$WATCHDOG_STATE_DIR" -name "token-report-*.done" -mtime +7 -delete 2>/dev/null || true
 fi
 
+# Append daily metrics to metrics.jsonl (Fix 7: historical metrics)
+METRICS_FILE="/srv/claude-bot/metrics.jsonl"
+METRICS_DATE=$(date +%Y-%m-%d)
+if [ ! -f "${WATCHDOG_STATE_DIR}/metrics-${METRICS_DATE}.done" ]; then
+    if command -v sqlite3 &>/dev/null && [ -f "$DB_PATH" ]; then
+        METRICS=$(sqlite3 "$DB_PATH" "
+SELECT json_object(
+  'date', date('now'),
+  'merged', (SELECT COUNT(*) FROM jobs WHERE state='merged' AND DATE(finished_at)=date('now')),
+  'failed', (SELECT COUNT(*) FROM jobs WHERE state='max_retry_exceeded' AND DATE(updated_at)=date('now')),
+  'pending', (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing')),
+  'tokens_in', COALESCE((SELECT SUM(token_input) FROM jobs WHERE DATE(finished_at)=date('now')),0),
+  'tokens_out', COALESCE((SELECT SUM(token_output) FROM jobs WHERE DATE(finished_at)=date('now')),0),
+  'total_merged', (SELECT COUNT(*) FROM jobs WHERE state='merged')
+);" 2>/dev/null || echo "")
+        if [ -n "$METRICS" ]; then
+            echo "$METRICS" >> "$METRICS_FILE"
+            touch "${WATCHDOG_STATE_DIR}/metrics-${METRICS_DATE}.done"
+            # Keep 90 days of metrics (one line per day, so truncate to 90 lines)
+            if [ -f "$METRICS_FILE" ]; then
+                tail -90 "$METRICS_FILE" > "${METRICS_FILE}.tmp" && mv "${METRICS_FILE}.tmp" "$METRICS_FILE"
+            fi
+            # Clean old done flags
+            find "$WATCHDOG_STATE_DIR" -name "metrics-*.done" -mtime +7 -delete 2>/dev/null || true
+        fi
+    fi
+fi
+
 # Daily SQLite backup
 BACKUP_DIR="/srv/claude-bot/backups"
 mkdir -p "$BACKUP_DIR"
@@ -167,6 +195,24 @@ fi
 # Clean old job logs (keep 7 days)
 if [ -d "/srv/claude-bot/logs/jobs" ]; then
     find /srv/claude-bot/logs/jobs -name "*.log" -mtime +7 -delete 2>/dev/null || true
+fi
+
+# Clean orphaned worktrees (older than 2 days, no running job) (Fix 8)
+WORKTREE_BASE="/srv/claude-bot/worktrees"
+if [ -d "$WORKTREE_BASE" ]; then
+    find "$WORKTREE_BASE" -mindepth 2 -maxdepth 2 -type d -mtime +2 | while read wt; do
+        issue_dir=$(basename "$wt")
+        issue_num=$(echo "$issue_dir" | grep -oE '[0-9]+$' || echo "")
+        if [ -n "$issue_num" ]; then
+            running=$(sqlite3 "$DB_PATH" \
+                "SELECT COUNT(*) FROM jobs WHERE worktree_path='$wt' AND state='running';" \
+                2>/dev/null || echo "1")
+            if [ "$running" -eq 0 ]; then
+                echo "$(date -u) Cleaning orphaned worktree: $wt" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+                git worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
+            fi
+        fi
+    done
 fi
 
 # Rotate log (keep last 500 lines)
