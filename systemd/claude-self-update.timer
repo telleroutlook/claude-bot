@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude Bot Self-Update Timer (every 5 minutes)
+Requires=claude-self-update.service
+
+[Timer]
+# First run a few minutes after boot so services have settled.
+OnBootSec=5min
+# Then every 5 minutes — gives a <=10min worst-case update window.
+OnUnitActiveSec=5min
+AccuracySec=30s
+# Catch up if a cycle was missed while the machine was off/asleep.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

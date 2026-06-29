@@ -1,0 +1,14 @@
+[Unit]
+Description=Claude Bot Self-Update (closed-loop deploy after PR merge)
+Documentation=https://github.com/telleroutlook/claude-bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/claude-bot/claude-bot.env
+ExecStart=/srv/claude-bot/bin/self-update.sh
+# Self-update must not be killed mid-deploy by systemd's default timeout; the
+# script's own 30s service-verification wait plus rsync/compile can take a bit.
+TimeoutStartSec=10min
