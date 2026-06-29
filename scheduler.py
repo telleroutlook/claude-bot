@@ -69,6 +69,9 @@ _member_cache: dict = _load_member_cache()
 # Tracks repos that need dep reanalysis (populated on new jobs or recent merges)
 _repos_needing_dep_reanalysis: set[str] = set()
 
+# Timestamp of last dep health check (0 → runs on first cycle)
+_last_dep_health_check: float = 0.0
+
 
 # ---------------------------------------------------------------------------
 # GitHub helpers
@@ -687,6 +690,217 @@ def reanalyze_existing_deps(conn: sqlite3.Connection, repos: list[str] | None = 
         conn.commit()
 
 
+# ---------------------------------------------------------------------------
+# Queue health: cycle detection and deadlock handling
+# ---------------------------------------------------------------------------
+
+# How long to suppress repeated Feishu deadlock alerts (2 hours)
+_DEADLOCK_NOTIFY_INTERVAL = 7200
+_DEADLOCK_FLAG_PREFIX = "/srv/claude-bot/watchdog/deadlock-notify-"
+
+TERMINAL_STATES = {"merged", "blocked", "max_retry_exceeded", "provider_blocked"}
+
+
+def detect_cycles_in_db(conn: sqlite3.Connection, repo: str | None = None) -> list[int]:
+    """Load pending job deps from DB and return job_ids involved in cycles."""
+    if repo:
+        rows = conn.execute("""
+            SELECT id, depends_on_jobs FROM jobs
+            WHERE state='pending' AND repo=?
+        """, (repo,)).fetchall()
+    else:
+        rows = conn.execute("""
+            SELECT id, depends_on_jobs FROM jobs
+            WHERE state='pending'
+        """).fetchall()
+
+    valid_ids = {r["id"] for r in rows}
+    scores: dict[int, dict] = {}
+    for r in rows:
+        deps = [d for d in json.loads(r["depends_on_jobs"] or "[]") if d in valid_ids]
+        scores[r["id"]] = {"depends_on": deps}
+
+    return detect_cycles(scores)
+
+
+def fix_circular_deps(conn: sqlite3.Connection, job_ids: list[int]):
+    """Clear deps for cycle-involved jobs, then re-analyze with AI."""
+    if not job_ids:
+        return
+
+    placeholders = ",".join("?" * len(job_ids))
+    conn.execute(
+        f"UPDATE jobs SET depends_on_jobs='[]', updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+        job_ids,
+    )
+    conn.commit()
+    log.info("Cleared depends_on_jobs for cycle jobs: %s", job_ids)
+
+    # Re-fetch full job data for AI re-analysis (at most 20 jobs)
+    rows = conn.execute(f"""
+        SELECT id, repo, issue_number, title, body, model_tier, labels_json
+        FROM jobs WHERE id IN ({placeholders})
+        LIMIT 20
+    """, job_ids).fetchall()
+
+    if not rows:
+        return
+
+    issues = [
+        {
+            "job_id": r["id"],
+            "repo": r["repo"],
+            "issue_number": r["issue_number"],
+            "title": r["title"],
+            "body": r["body"] or "",
+            "labels": json.loads(r["labels_json"] or "[]"),
+            "model_tier": r["model_tier"],
+        }
+        for r in rows
+    ]
+
+    anti_cycle_suffix = (
+        "\n\nIMPORTANT: Do NOT create circular dependencies. "
+        "A depends on B means B must be done first. "
+        "If A and B are parallel, both get depends_on=[]. "
+        "Never make two tasks depend on each other."
+    )
+    scores = score_and_analyze_deps_with_suffix(issues, anti_cycle_suffix)
+
+    for issue in issues:
+        job_id = issue["job_id"]
+        if job_id in scores:
+            s = scores[job_id]
+            conn.execute(
+                "UPDATE jobs SET priority=?, priority_reason=?, depends_on_jobs=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (s["priority"], s["reason"], json.dumps(s["depends_on"]), job_id),
+            )
+            log.info("Re-analyzed job %d after cycle fix: priority=%d depends_on=%s",
+                     job_id, s["priority"], s["depends_on"])
+    conn.commit()
+
+
+def _check_cycles_for_repos(conn: sqlite3.Connection, repos: list[str]):
+    """Lightweight cycle check limited to the given repos; fix if found."""
+    for repo in repos:
+        cycles = detect_cycles_in_db(conn, repo=repo)
+        if cycles:
+            log.warning("Cycles detected in repo %s involving jobs %s — fixing", repo, cycles)
+            fix_circular_deps(conn, cycles)
+
+
+def notify_deadlock_event(conn: sqlite3.Connection, blocked_jobs: list[dict]):
+    """Send a Feishu notification for a queue deadlock, rate-limited to once per 2h."""
+    import notify as notify_mod
+
+    # Use a flag file to avoid spamming (one per 2-hour window)
+    flag_file = _DEADLOCK_FLAG_PREFIX + time.strftime("%Y-%m-%d-%H", time.gmtime())
+    try:
+        if Path(flag_file).exists():
+            return
+        Path(flag_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(flag_file).touch()
+        # Clean old flags
+        for p in Path(flag_file).parent.glob("deadlock-notify-*"):
+            try:
+                age = time.time() - p.stat().st_mtime
+                if age > 86400:
+                    p.unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # Write to watchdog.log
+    log_path = Path("/srv/claude-bot/watchdog/watchdog.log")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a") as lf:
+            lf.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} DEADLOCK: {len(blocked_jobs)} jobs blocked\n")
+    except Exception:
+        pass
+
+    by_repo: dict[str, int] = {}
+    for j in blocked_jobs:
+        by_repo[j["repo"]] = by_repo.get(j["repo"], 0) + 1
+
+    details_lines = [f"  - {repo}: {cnt} 个" for repo, cnt in by_repo.items()]
+    details = "\n".join(details_lines)
+
+    primary_repo = blocked_jobs[0]["repo"] if blocked_jobs else "unknown"
+    try:
+        notify_mod.notify_deadlock(len(blocked_jobs), primary_repo, details)
+    except Exception as e:
+        log.warning("Failed to send deadlock notification: %s", e)
+
+
+def run_dep_health_check(conn: sqlite3.Connection):
+    """
+    Periodic queue health check (runs every 30 min):
+    1. Detect and fix circular dependencies in all pending jobs.
+    2. Detect queue deadlock (all executable pending jobs are dep-blocked).
+    """
+    log.info("Running dep health check...")
+
+    # --- 1. Cycle detection ---
+    cycles = detect_cycles_in_db(conn)
+    if cycles:
+        log.warning("Dep health check: cycles detected in jobs %s — fixing", cycles)
+        fix_circular_deps(conn, cycles)
+    else:
+        log.debug("Dep health check: no cycles found")
+
+    # --- 2. Deadlock detection ---
+    # Determine executable repos (mode=full with bare_repo_path set)
+    repos_cfg = load_repos_yml()
+    executable_repos = {
+        r["repo"] for r in repos_cfg
+        if r.get("mode", "full") == "full" and r.get("bare_repo_path")
+    }
+
+    if not executable_repos:
+        return
+
+    placeholders = ",".join("?" * len(executable_repos))
+    pending_executable = conn.execute(f"""
+        SELECT id, repo, depends_on_jobs FROM jobs
+        WHERE state='pending' AND repo IN ({placeholders})
+    """, list(executable_repos)).fetchall()
+
+    if not pending_executable:
+        return  # Nothing pending — not a deadlock, just empty queue
+
+    # For each pending executable job, check if it has any unfinished dep
+    blocked_jobs = []
+    for row in pending_executable:
+        deps = json.loads(row["depends_on_jobs"] or "[]")
+        if not deps:
+            # This job is immediately runnable — no deadlock
+            return
+        # Check if any dep is NOT in a terminal state
+        dep_ph = ",".join("?" * len(deps))
+        blocking = conn.execute(f"""
+            SELECT COUNT(*) as cnt FROM jobs
+            WHERE id IN ({dep_ph}) AND state NOT IN ({','.join('?' * len(TERMINAL_STATES))})
+        """, deps + list(TERMINAL_STATES)).fetchone()
+        if blocking and blocking["cnt"] > 0:
+            blocked_jobs.append({"id": row["id"], "repo": row["repo"]})
+        else:
+            # At least one job has all deps finished — not deadlocked
+            return
+
+    # All pending executable jobs are blocked
+    if len(blocked_jobs) == len(pending_executable) and blocked_jobs:
+        log.warning("Queue deadlock detected: %d pending executable jobs all blocked", len(blocked_jobs))
+        notify_deadlock_event(conn, blocked_jobs)
+        # Auto-fix: re-run cycle detection and fix; if still stuck, clear all cycles
+        new_cycles = detect_cycles_in_db(conn)
+        if new_cycles:
+            fix_circular_deps(conn, new_cycles)
+        else:
+            log.info("No new cycles found after deadlock detection — deps may reference merged/terminal jobs")
+
+
 def process_external_discussions(conn: sqlite3.Connection, new_external_ids: set[int]):
     """
     Advance the discussion state machine for all open external issues.
@@ -1064,6 +1278,7 @@ def load_repos_yml() -> list[dict]:
 
 
 def scheduler_loop():
+    global _last_dep_health_check
     conn = open_db()
     log.info(
         "Scheduler started. DB=%s repos=%s poll=%ss ai_scoring=%s",
@@ -1123,6 +1338,9 @@ def scheduler_loop():
                 assign_priorities(conn, new_member_jobs)
                 for j in new_member_jobs:
                     _repos_needing_dep_reanalysis.add(j["repo"])
+                # Change 2: check for cycles in the newly scored repos
+                new_repos = list({j["repo"] for j in new_member_jobs})
+                _check_cycles_for_repos(conn, new_repos)
             elif new_member_jobs and rate_limited:
                 log.info("Provider rate-limited — skipping AI scoring, using heuristics")
                 for job in new_member_jobs:
@@ -1195,6 +1413,14 @@ def scheduler_loop():
                     log.info("  @%s %s#%d [%s] %r",
                              row["author_login"], row["repo"], row["issue_number"],
                              row["discussion_state"], row["title"][:45])
+
+            # Periodic dep health check (every 30 min) — Change 1
+            if time.time() - _last_dep_health_check > 1800:
+                try:
+                    run_dep_health_check(conn)
+                    _last_dep_health_check = time.time()
+                except Exception:
+                    log.exception("Dep health check error")
 
         except Exception:
             log.exception("Scheduler loop error")

@@ -209,3 +209,11 @@ def notify_rate_limited(provider: str, resume_at: str):
         feishu_title="⏸ Rate Limited",
         feishu_color="grey",
     )
+
+
+def notify_deadlock(blocked_count: int, repo: str, details: str = ""):
+    notify(
+        f"**{repo}**: {blocked_count} 个任务全部被依赖阻塞\n{details}\n\n已自动清除循环依赖，正在重新分析执行顺序。",
+        feishu_title="⚠️ 队列死锁自动修复",
+        feishu_color="orange",
+    )

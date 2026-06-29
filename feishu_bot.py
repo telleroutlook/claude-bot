@@ -466,46 +466,55 @@ def reply_message(message_id: str, text: str, thread_id: str = ""):
         send_text_to_group(text)
 
 
-def call_ai_for_command(user_text: str) -> dict:
+def call_ai_for_command(user_text: str, queue_summary: str = "") -> dict:
     """
-    Use glm-4.7 to parse a natural language command.
-    Returns: {"intent": str, "repo": str, "title": str, "body": str, "raw": str}
-    intents: create_issue | query_status | query_queue | unknown
+    Use glm-4.7 to understand any natural language message and parse intent.
+    Returns: {"intent": str, "repo": str, "title": str, "body": str, "response": str}
+    intents: create_issue | query_status | query_queue | query_detail | unknown
     """
     if not ANTHROPIC_AUTH_TOKEN:
         return {"intent": "unknown", "raw": user_text}
 
     known_repos = "\n".join(f"  {k} → {v}" for k, v in REPO_ALIASES.items())
-    prompt = f"""You are a command parser for an autonomous GitHub development bot.
-The user sent a message to the bot. Parse it into structured JSON.
+    context = f"\nCurrent queue summary:\n{queue_summary}" if queue_summary else ""
+
+    prompt = f"""You are an intelligent assistant for an autonomous GitHub development bot.
+The user sent you a message in Chinese or English. Understand their intent and respond appropriately.
+{context}
 
 Known repo aliases:
 {known_repos}
 
 User message: {user_text}
 
-Return ONLY JSON:
+Possible intents:
+- create_issue: user wants to create a development task, fix, feature, or issue
+- query_status: user asks what's currently running, recent merges, today's progress, how many done
+- query_queue: user asks what's pending, what's next, how many tasks left, queue status
+- query_detail: user asks a specific question about a task, repo, or the system that needs a thoughtful answer
+- unknown: greeting, small talk, or something unrelated to dev tasks
+
+Return ONLY valid JSON with no extra text:
 {{
-  "intent": "create_issue" | "query_status" | "query_queue" | "unknown",
-  "repo": "<full repo name or empty>",
-  "title": "<issue title if create_issue>",
-  "body": "<issue body/description if create_issue, or empty>",
-  "response": "<friendly Chinese response if intent is unknown or query>"
+  "intent": "create_issue" | "query_status" | "query_queue" | "query_detail" | "unknown",
+  "repo": "<full repo name, required for create_issue, empty for queries>",
+  "title": "<concise English issue title with prefix fix:/feat:/docs:/test:, only for create_issue>",
+  "body": "<English acceptance criteria, only for create_issue>",
+  "response": "<helpful Chinese reply for query_detail or unknown intents>"
 }}
 
-Rules:
-- create_issue: user wants to create a task/issue/fix/feature
-- query_status: user asks about current running job or recent activity
-- query_queue: user asks about pending tasks in the queue
-- If no repo is mentioned, use "WasmAgent/wasmagent" as default
-- Title should be concise, English, with conventional prefix (fix:/feat:/docs:)
-- Body should be the acceptance criteria in English
+Important:
+- For queries: don't just return query_status/query_queue — include a helpful "response" field that answers the question based on the queue summary above
+- For create_issue: title must be English with conventional commit prefix
+- If user asks about progress, recent work, or current status → query_status
+- If user asks what's pending or what runs next → query_queue
+- If repo not mentioned in create_issue, default to "WasmAgent/wasmagent"
 """
 
     try:
         payload = json.dumps({
             "model": "glm-4.7",
-            "max_tokens": 512,
+            "max_tokens": 600,
             "messages": [{"role": "user", "content": prompt}],
         }).encode()
         req = urllib.request.Request(
@@ -616,14 +625,13 @@ def handle_message(event: dict, message_id: str):
 
     log.info("Processing message from %s: %r", sender, raw_text[:80])
 
-    # Fast path for common queries
-    lower = raw_text.lower()
-    if any(w in lower for w in ("状态", "队列", "任务", "status", "queue", "进度", "当前")):
-        reply_message(message_id, get_queue_summary())
-        return
+    # Always use AI to understand intent — pass queue summary so AI can answer questions directly
 
-    # Parse command with AI
-    parsed = call_ai_for_command(raw_text)
+    # Get current queue state to give AI context for answering questions
+    queue_summary = get_queue_summary()
+
+    # Parse command with AI (glm-4.7 for cost efficiency)
+    parsed = call_ai_for_command(raw_text, queue_summary=queue_summary)
     intent = parsed.get("intent", "unknown")
 
     if intent == "create_issue":
@@ -674,7 +682,14 @@ def handle_message(event: dict, message_id: str):
             reply_message(message_id, f"❌ 创建失败：{url[:200]}")
 
     elif intent in ("query_status", "query_queue"):
-        reply_message(message_id, get_queue_summary())
+        # AI can add extra context via "response" field, or fall back to raw summary
+        ai_response = parsed.get("response", "").strip()
+        reply_message(message_id, ai_response if ai_response else queue_summary)
+
+    elif intent == "query_detail":
+        # AI answered a specific question in the "response" field
+        response = parsed.get("response", "").strip()
+        reply_message(message_id, response if response else queue_summary)
 
     else:
         response = parsed.get("response", "")
@@ -684,9 +699,10 @@ def handle_message(event: dict, message_id: str):
             reply_message(message_id,
                 "🤖 我可以帮你：\n"
                 "• **创建任务**：「ati fix: 问题描述」「was feat: 新功能」\n"
-                "• **查看队列**：「队列状态」「当前任务」\n\n"
+                "• **查看进度**：「进度如何」「还有几个任务」「当前在做什么」\n\n"
                 "仓库简称：ati=agent-trust-infra, was=wasmagent, js=wasmagent-js, bs=bscode"
             )
+
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

@@ -128,8 +128,62 @@ for service in "${SERVICES[@]}"; do
     fi
 done
 
+check_queue_health() {
+    # Detect queue deadlock: no jobs can run
+    if ! command -v python3 &>/dev/null || [ ! -f "$DB_PATH" ]; then return; fi
+
+    DEADLOCK_FLAG="$WATCHDOG_STATE_DIR/deadlock-$(date +%Y-%m-%d-%H).flag"
+    [ -f "$DEADLOCK_FLAG" ] && return  # already handled this hour
+
+    # Count pending jobs that are runnable (not dependency-blocked)
+    RUNNABLE=$(sqlite3 "$DB_PATH" "
+        SELECT COUNT(*) FROM jobs j
+        WHERE j.state='pending'
+          AND NOT EXISTS (
+            SELECT 1 FROM jobs dep
+            WHERE dep.id IN (SELECT value FROM json_each(j.depends_on_jobs))
+            AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked')
+          )
+    " 2>/dev/null || echo "1")
+
+    TOTAL_PENDING=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM jobs WHERE state='pending';" 2>/dev/null || echo "1")
+
+    if [ "$TOTAL_PENDING" -gt 0 ] && [ "$RUNNABLE" -eq 0 ]; then
+        echo "$(date -u) DEADLOCK DETECTED: $TOTAL_PENDING pending jobs, 0 runnable" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+
+        # Auto-fix: clear all depends_on_jobs for pending jobs (break the deadlock)
+        sqlite3 "$DB_PATH" "
+            UPDATE jobs SET depends_on_jobs='[]', updated_at=CURRENT_TIMESTAMP
+            WHERE state='pending';
+        " 2>/dev/null && \
+        echo "$(date -u) Auto-fixed: cleared all deps for pending jobs" >> "$WATCHDOG_STATE_DIR/watchdog.log"
+
+        touch "$DEADLOCK_FLAG"
+        # Clean old flags
+        find "$WATCHDOG_STATE_DIR" -name "deadlock-*.flag" -mtime +1 -delete 2>/dev/null || true
+
+        # Send Feishu notification
+        if [ -n "$FEISHU_WEBHOOK_URL" ]; then
+            python3 - <<PYEOF 2>/dev/null || true
+import os, sys
+sys.path.insert(0, '/srv/claude-bot')
+os.environ.setdefault('FEISHU_WEBHOOK_URL', '$FEISHU_WEBHOOK_URL')
+os.environ.setdefault('FEISHU_SIGN_KEY', '${FEISHU_SIGN_KEY:-}')
+try:
+    from notify import notify
+    notify("⚠️ 开发队列死锁！\n\n${TOTAL_PENDING} 个任务全部被依赖阻塞，无法执行。\n\n已自动清除循环依赖，任务将继续执行。", feishu_title="⚠️ 队列死锁已自动修复", feishu_color="orange")
+except Exception as e:
+    print(e)
+PYEOF
+        fi
+    fi
+}
+
 # DB health check
 check_db_health
+
+# Queue deadlock check
+check_queue_health
 
 # Daily token report (only once per day)
 REPORT_FLAG="$WATCHDOG_STATE_DIR/token-report-$(date +%Y-%m-%d).done"
