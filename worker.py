@@ -41,6 +41,13 @@ from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
     repo_circuit_open, record_repo_failure, record_repo_success,
 )
+# Watchdog self-fix feedback loop (issue #7): record error events so the
+# watchdog can detect crash loops / worktree failures / systemic errors.
+try:
+    from watchdog import record_error_event
+except Exception:  # pragma: no cover - watchdog is a leaf module
+    def record_error_event(*_a, **_k):
+        pass
 from git_ops import (
     git, gh, slugify, create_worktree, recover_worktree, remove_worktree,
     commit_and_push, wip_checkpoint, create_or_update_pr, get_pr_head_sha,
@@ -915,6 +922,7 @@ def mark_failed(conn: sqlite3.Connection, job_id: int, error: str):
         WHERE id=?
     """, (error[:2000], job_id))
     conn.commit()
+    record_error_event(conn, job_id, error, stage="failed_retry")
 
 
 def mark_blocked(conn: sqlite3.Connection, job_id: int, reason: str):
@@ -927,6 +935,7 @@ def mark_blocked(conn: sqlite3.Connection, job_id: int, reason: str):
     """, (reason[:2000], job_id))
     conn.commit()
     log.warning("Job %d blocked: %s", job_id, reason)
+    record_error_event(conn, job_id, reason, stage="blocked")
     # Also clean worktree
     row = conn.execute("SELECT worktree_path, repo FROM jobs WHERE id=?", (job_id,)).fetchone()
     if row and row["worktree_path"] and Path(row["worktree_path"]).exists():
@@ -951,6 +960,7 @@ def mark_max_retry(conn: sqlite3.Connection, job_id: int, stage: str, reason: st
     """, (f"max_retry_{stage}", reason[:2000], job_id))
     conn.commit()
     log.warning("Job %d exceeded max retries at stage %s", job_id, stage)
+    record_error_event(conn, job_id, reason, stage=stage)
 
     # Also clean worktree
     if row and row["worktree_path"] and Path(row["worktree_path"]).exists():

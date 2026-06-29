@@ -147,6 +147,46 @@ CREATE TABLE IF NOT EXISTS patrol_dismissed (
   dismissed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(repo, title_hash)
 );
+
+-- watchdog self-fix feedback loop (issue #7)
+CREATE TABLE IF NOT EXISTS watchdog_error_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id INTEGER NOT NULL,
+  repo TEXT,
+  issue_number INTEGER,
+  category TEXT NOT NULL,
+  error_hash TEXT NOT NULL,
+  error_text TEXT DEFAULT '',
+  stage TEXT,
+  retry_count INTEGER,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_wee_job_time ON watchdog_error_events(job_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_wee_hash_time ON watchdog_error_events(error_hash, created_at);
+
+CREATE TABLE IF NOT EXISTS watchdog_self_fix_issues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  issue_number INTEGER NOT NULL,
+  error_hash TEXT NOT NULL,
+  trigger_reason TEXT NOT NULL,
+  title TEXT DEFAULT '',
+  state TEXT DEFAULT 'open',
+  filed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_action_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  resolved_at TEXT,
+  UNIQUE(repo, issue_number)
+);
+CREATE INDEX IF NOT EXISTS idx_wsfi_hash ON watchdog_self_fix_issues(error_hash);
+
+CREATE TABLE IF NOT EXISTS watchdog_requeue_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  issue_number INTEGER NOT NULL,
+  job_id INTEGER NOT NULL,
+  reason TEXT,
+  requeued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(issue_number, job_id)
+);
 """
 
 MIGRATIONS = [
