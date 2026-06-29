@@ -221,3 +221,17 @@ def notify_deadlock(blocked_count: int, repo: str, details: str = ""):
         feishu_title="⚠️ 队列死锁自动修复",
         feishu_color="orange",
     )
+
+
+def notify_crash_loop_abort(job_id: int, repo: str, issue_number: int,
+                            title: str, crash_count: int, traceback_text: str):
+    """Send alert when a job is aborted due to a crash loop."""
+    tb_preview = traceback_text[:500] if traceback_text else "(no traceback)"
+    notify(
+        f"🚨 **Crash loop aborted** — job {job_id} ({repo}#{issue_number})\n"
+        f"Title: {title}\n"
+        f"Crashes: {crash_count} within 60 seconds\n\n"
+        f"**Traceback:**\n```\n{tb_preview}\n```",
+        feishu_title=f"🚨 Crash Loop Abort: {repo}#{issue_number}",
+        feishu_color="red",
+    )
