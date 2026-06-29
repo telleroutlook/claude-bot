@@ -697,7 +697,15 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bo
         if filed == 0 and actionable:
             log.info("[%s] %d suggestion(s) were duplicates or already dismissed — nothing new to file", repo, len(actionable))
 
-    mark_patrolled(repo)
+    if not actionable:
+        # Extend cooldown — no actionable suggestions found this run
+        # Subtract one cooldown period so next check is in 2x cooldown from now
+        state = load_patrol_state()
+        state[repo] = time.time() - (PATROL_COOLDOWN_HOURS * 3600)
+        save_patrol_state(state)
+        log.info("[%s] No suggestions found — next patrol in %dh", repo, PATROL_COOLDOWN_HOURS * 2)
+    else:
+        mark_patrolled(repo)
 
 
 def patrol_fn_name(suggestion: dict) -> str:

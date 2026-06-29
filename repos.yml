@@ -110,3 +110,14 @@ repositories:
     enqueue_label: claude
     automerge_default: false
     enabled: true
+
+  # Note: /root/github/claude-bot must be cloned on VPS for patrol to work
+  # Run: git clone https://TOKEN@github.com/telleroutlook/claude-bot.git /root/github/claude-bot
+  - id: claude-bot
+    repo: telleroutlook/claude-bot
+    project_name: claude-bot
+    mode: discuss_only
+    base_branch: main
+    enqueue_label: claude
+    automerge_default: false
+    enabled: true

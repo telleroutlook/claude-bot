@@ -195,7 +195,8 @@ def write_status(conn: sqlite3.Connection):
                  WHERE state='max_retry_exceeded'
                  AND stage NOT IN ('permanently_excluded', 'discuss_only_mode', 'repo_not_registered')
                 ) as failed,
-                (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')) as pending,
+                (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+                 AND stage NOT IN ('discuss_only_mode', 'permanently_excluded', 'repo_not_registered')) as pending,
                 (SELECT COUNT(*) FROM jobs WHERE state='running') as running,
                 (SELECT COUNT(*) FROM jobs WHERE state IN ('rate_limit_paused','quota_exhausted')) as rate_limited,
                 (SELECT COALESCE(SUM(token_input),0) FROM jobs) as total_token_input,
@@ -211,6 +212,15 @@ def write_status(conn: sqlite3.Connection):
         rate_limit_resumes = conn.execute("""
             SELECT MAX(next_retry_at) FROM jobs WHERE state='rate_limit_paused'
         """).fetchone()[0]
+        import time as _time
+        recovers_in = None
+        if rate_limit_resumes:
+            try:
+                from datetime import datetime as _dt
+                resumes_dt = _dt.strptime(rate_limit_resumes, "%Y-%m-%d %H:%M:%S")
+                recovers_in = max(0, int((resumes_dt - _dt.utcnow()).total_seconds()))
+            except Exception:
+                pass
         status = {
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "merged": stats["merged"],
@@ -218,6 +228,7 @@ def write_status(conn: sqlite3.Connection):
             "pending": stats["pending"],
             "rate_limited": stats["rate_limited"],
             "rate_limited_resumes_at": rate_limit_resumes,
+            "rate_limited_recovers_in_seconds": recovers_in,
             "running": stats["running"],
             "total_tokens": stats["total_token_input"] + stats["total_token_output"],
             "avg_tokens_per_job": int(stats["avg_tokens_per_job"]),
@@ -234,6 +245,27 @@ def write_status(conn: sqlite3.Connection):
             LIMIT 5
         """).fetchall()
         status["retry_breakdown"] = {r["stage"]: r["cnt"] for r in retry_reasons}
+        repo_stats = conn.execute("""
+            SELECT repo,
+                SUM(CASE WHEN state='merged' THEN 1 ELSE 0 END) as merged,
+                SUM(CASE WHEN state='max_retry_exceeded'
+                    AND stage NOT IN ('permanently_excluded','discuss_only_mode','repo_not_registered')
+                    THEN 1 ELSE 0 END) as failed,
+                ROUND(AVG(CASE WHEN state='merged' THEN retry_count ELSE NULL END), 1) as avg_retries
+            FROM jobs
+            WHERE repo NOT LIKE '%claude-bot-sandbox%'
+            GROUP BY repo
+            HAVING merged > 0 OR failed > 0
+            ORDER BY merged DESC
+        """).fetchall()
+        status["repo_breakdown"] = {
+            r["repo"].split("/")[-1]: {
+                "merged": r["merged"],
+                "failed": r["failed"] or 0,
+                "avg_retries": r["avg_retries"] or 0,
+            }
+            for r in repo_stats
+        }
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
             json.dump(status, f, indent=2)
     except Exception as e:
