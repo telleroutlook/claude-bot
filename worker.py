@@ -602,6 +602,21 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
 
 
 # ---------------------------------------------------------------------------
+# Pre-implementation judgment preamble (issue #91)
+# ---------------------------------------------------------------------------
+# Instructs the implementer to judge feasibility before writing code,
+# reducing wasted tokens on already-resolved or unimplementable issues.
+
+PRE_IMPLEMENTATION_JUDGMENT_PREAMBLE = (
+    "Pre-implementation judgment — before writing any code:\n"
+    "- Skim relevant source files to check if this issue is already resolved.\n"
+    "- Verify that acceptance criteria are clear and actionable.\n"
+    "- If the issue is already resolved, a duplicate, or lacks clear criteria, "
+    "summarize why in your final output instead of producing a no-op diff.\n\n"
+)
+
+
+# ---------------------------------------------------------------------------
 # Main job execution
 # ---------------------------------------------------------------------------
 
@@ -784,6 +799,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
 
         implement_prompt = (
             prompt_prefix
+            + PRE_IMPLEMENTATION_JUDGMENT_PREAMBLE
             + f"Use the implementer agent.\n\n"
             + f"Issue title:\n{title}\n\n"
             + f"Issue body:\n{body}\n\n"
@@ -810,6 +826,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             # Rebuild prompt with truncated body; title is never truncated.
             implement_prompt = (
                 prompt_prefix
+                + PRE_IMPLEMENTATION_JUDGMENT_PREAMBLE
                 + "Use the implementer agent.\n\n"
                 + f"Issue title:\n{title}\n\n"
                 + f"Issue body:\n{truncated_body}{trunc_notice}\n\n"
