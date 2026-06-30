@@ -310,6 +310,12 @@ deploy_code() {
         --include='/migrations/***' \
         --exclude='*' \
         "$SRC_REPO/" "$DEPLOY_DIR/" 2>>"$LOG_FILE"
+    # Ensure all shell scripts in bin/ are executable.  rsync -a preserves the
+    # source permissions, but git only tracks the executable bit and new files
+    # may be committed without it — and a clone made by the source checkout
+    # will reflect whatever mode git recorded.  An explicit chmod guarantees
+    # every bin/*.sh is runnable regardless of source repo state (#70).
+    chmod +x "$DEPLOY_DIR"/bin/*.sh 2>/dev/null || true
 }
 
 compile_check() {

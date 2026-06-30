@@ -655,6 +655,85 @@ else
     bad "stall file should be cleared after gate passes"
 fi
 
+# ── Tests for issue #70: deploy_code must preserve execute permission on bin/*.sh ──
+#
+# rsync -a preserves the source file permissions, but git only tracks the
+# executable bit and a file committed without it will be 0644 in the source
+# clone.  deploy_code() must guarantee that all bin/*.sh files are executable
+# in $DEPLOY_DIR after the rsync.
+
+echo ""
+echo "── issue #70: deploy_code preserves execute permission on bin/*.sh ──"
+
+# Helper: call deploy_code with redirected paths.
+run_deploy_code() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        export SELF_UPDATE_SRC_REPO="$tmp/src"
+        export SELF_UPDATE_DEPLOY_DIR="$tmp/deploy"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        deploy_code
+    )
+}
+
+# 33. bin/*.sh files are executable after deploy_code, even when source lacks +x.
+T="$(setup)"
+mkdir -p "$T/src/bin" "$T/deploy/bin"
+# Create a shell script in the source WITHOUT execute permission (0644).
+printf '#!/usr/bin/env bash\necho hello\n' > "$T/src/bin/test-script.sh"
+chmod 644 "$T/src/bin/test-script.sh"
+# Verify the source file is NOT executable before deploy.
+if [ -x "$T/src/bin/test-script.sh" ]; then
+    bad "test-script.sh should NOT be executable in source (setup error)"
+else
+    ok "test-script.sh is non-executable in source (as intended)"
+fi
+# Run deploy_code.
+run_deploy_code "$T" 2>/dev/null || true
+# After deploy, the file in $DEPLOY_DIR/bin/ MUST be executable.
+if [ -x "$T/deploy/bin/test-script.sh" ]; then
+    ok "bin/*.sh is executable after deploy_code despite source lacking +x"
+else
+    bad "bin/*.sh lost execute permission after deploy_code (#70)"
+fi
+
+# 34. Existing executable bin/*.sh files remain executable after deploy_code.
+T="$(setup)"
+mkdir -p "$T/src/bin" "$T/deploy/bin"
+printf '#!/usr/bin/env bash\necho hello\n' > "$T/src/bin/already-exec.sh"
+chmod 755 "$T/src/bin/already-exec.sh"
+run_deploy_code "$T" 2>/dev/null || true
+if [ -x "$T/deploy/bin/already-exec.sh" ]; then
+    ok "bin/*.sh that was already executable stays executable after deploy_code"
+else
+    bad "bin/*.sh that was executable lost execute permission after deploy_code"
+fi
+
+# 35. Multiple bin/*.sh files all get execute permission.
+T="$(setup)"
+mkdir -p "$T/src/bin" "$T/deploy/bin"
+for name in a.sh b.sh c.sh; do
+    printf '#!/usr/bin/env bash\necho %s\n' "$name" > "$T/src/bin/$name"
+    chmod 644 "$T/src/bin/$name"
+done
+run_deploy_code "$T" 2>/dev/null || true
+all_exec=true
+for name in a.sh b.sh c.sh; do
+    if [ ! -x "$T/deploy/bin/$name" ]; then
+        all_exec=false
+        break
+    fi
+done
+if $all_exec; then
+    ok "all bin/*.sh files get execute permission after deploy_code"
+else
+    bad "some bin/*.sh files lost execute permission after deploy_code"
+fi
+
 echo ""
 echo "──"
 echo "results: $PASS passed, $FAIL failed"
