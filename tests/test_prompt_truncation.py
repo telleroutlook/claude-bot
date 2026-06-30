@@ -42,8 +42,16 @@ class TestPromptTruncation(unittest.TestCase):
                 "git diff is focused on the issue, and acceptance criteria are satisfied; "
                 "or stop after 30 turns.\n\n"
             )
+        judgment_preamble = (
+            "Pre-implementation judgment — before writing any code:\n"
+            "- Skim relevant source files to check if this issue is already resolved.\n"
+            "- Verify that acceptance criteria are clear and actionable.\n"
+            "- If the issue is already resolved, a duplicate, or lacks clear criteria, "
+            "summarize why in your final output instead of producing a no-op diff.\n\n"
+        )
         return (
             prompt_prefix
+            + judgment_preamble
             + "Use the implementer agent.\n\n"
             + f"Issue title:\n{title}\n\n"
             + f"Issue body:\n{body}\n\n"
@@ -64,9 +72,17 @@ class TestPromptTruncation(unittest.TestCase):
                 "git diff is focused on the issue, and acceptance criteria are satisfied; "
                 "or stop after 30 turns.\n\n"
             )
+        judgment_preamble = (
+            "Pre-implementation judgment — before writing any code:\n"
+            "- Skim relevant source files to check if this issue is already resolved.\n"
+            "- Verify that acceptance criteria are clear and actionable.\n"
+            "- If the issue is already resolved, a duplicate, or lacks clear criteria, "
+            "summarize why in your final output instead of producing a no-op diff.\n\n"
+        )
         trunc_notice = "\n\n[BODY TRUNCATED — full body in FULL_ISSUE_BODY.md in this worktree]\n"
         return (
             prompt_prefix
+            + judgment_preamble
             + "Use the implementer agent.\n\n"
             + f"Issue title:\n{title}\n\n"
             + f"Issue body:\n{truncated_body}{trunc_notice}\n\n"
@@ -188,8 +204,16 @@ class TestIntegrationExecuteJobTruncation(unittest.TestCase):
                 "git diff is focused on the issue, and acceptance criteria are satisfied; "
                 "or stop after 30 turns.\n\n"
             )
+            judgment_preamble = (
+                "Pre-implementation judgment — before writing any code:\n"
+                "- Skim relevant source files to check if this issue is already resolved.\n"
+                "- Verify that acceptance criteria are clear and actionable.\n"
+                "- If the issue is already resolved, a duplicate, or lacks clear criteria, "
+                "summarize why in your final output instead of producing a no-op diff.\n\n"
+            )
             implement_prompt = (
                 prompt_prefix
+                + judgment_preamble
                 + "Use the implementer agent.\n\n"
                 + f"Issue title:\n{title}\n\n"
                 + f"Issue body:\n{body}\n\n"
@@ -212,6 +236,7 @@ class TestIntegrationExecuteJobTruncation(unittest.TestCase):
                 trunc_notice = "\n\n[BODY TRUNCATED — full body in FULL_ISSUE_BODY.md in this worktree]\n"
                 implement_prompt = (
                     prompt_prefix
+                    + judgment_preamble
                     + "Use the implementer agent.\n\n"
                     + f"Issue title:\n{title}\n\n"
                     + f"Issue body:\n{truncated_body}{trunc_notice}\n\n"
@@ -246,8 +271,16 @@ class TestIntegrationExecuteJobTruncation(unittest.TestCase):
             "git diff is focused on the issue, and acceptance criteria are satisfied; "
             "or stop after 30 turns.\n\n"
         )
+        judgment_preamble = (
+            "Pre-implementation judgment — before writing any code:\n"
+            "- Skim relevant source files to check if this issue is already resolved.\n"
+            "- Verify that acceptance criteria are clear and actionable.\n"
+            "- If the issue is already resolved, a duplicate, or lacks clear criteria, "
+            "summarize why in your final output instead of producing a no-op diff.\n\n"
+        )
         implement_prompt = (
             prompt_prefix
+            + judgment_preamble
             + "Use the implementer agent.\n\n"
             + f"Issue title:\n{title}\n\n"
             + f"Issue body:\n{body}\n\n"
@@ -260,6 +293,42 @@ class TestIntegrationExecuteJobTruncation(unittest.TestCase):
             + "- Run relevant local checks if allowed by policy.\n"
         )
         self.assertLess(len(implement_prompt), 3800)
+
+
+class TestPreImplementationJudgmentPreamble(unittest.TestCase):
+    """Tests for the pre-implementation judgment preamble (issue #91)."""
+
+    def test_preamble_present_in_normal_prompt(self):
+        """The judgment preamble must appear in every implement prompt."""
+        prompt = TestPromptTruncation()._build_prompt_like_worker("fix: bug", "body")
+        self.assertIn("Pre-implementation judgment", prompt)
+        self.assertIn("already resolved", prompt)
+        self.assertIn("no-op diff", prompt)
+
+    def test_preamble_present_in_truncated_prompt(self):
+        """The judgment preamble survives truncation."""
+        truncated = TestPromptTruncation()._build_truncated_prompt_like_worker(
+            "fix: bug", "short body"
+        )
+        self.assertIn("Pre-implementation judgment", truncated)
+
+    def test_preamble_comes_before_issue_title(self):
+        """The preamble must appear before the issue title in the prompt."""
+        title = "feat: new feature"
+        prompt = TestPromptTruncation()._build_prompt_like_worker(title, "body")
+        preamble_idx = prompt.index("Pre-implementation judgment")
+        title_idx = prompt.index(f"Issue title:\n{title}")
+        self.assertLess(preamble_idx, title_idx,
+                        "Judgment preamble must come before the issue title")
+
+    def test_preamble_present_in_worker_constant(self):
+        """The constant PRE_IMPLEMENTATION_JUDGMENT_PREAMBLE must be importable."""
+        import worker
+        self.assertTrue(hasattr(worker, "PRE_IMPLEMENTATION_JUDGMENT_PREAMBLE"))
+        preamble = worker.PRE_IMPLEMENTATION_JUDGMENT_PREAMBLE
+        self.assertIn("already resolved", preamble)
+        self.assertIn("no-op diff", preamble)
+        self.assertTrue(len(preamble) > 50, "Preamble should be substantive")
 
 
 class TestGitignoreContainsFullIssueBody(unittest.TestCase):
