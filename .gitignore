@@ -5,3 +5,4 @@ __pycache__/
 logs/
 patrol-state.json
 .claude/
+FULL_ISSUE_BODY.md
