@@ -1311,6 +1311,12 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
         else:
             _prov._rate_limit_recovery_time = 0.0
 
+    # Recover rate_limit_paused jobs so they appear in the query below.
+    # Without this the worker stays idle until the next scheduler cycle
+    # (up to POLL_INTERVAL=120 s) after a provider cooldown expires.
+    from scheduler import recover_rate_limit_paused_jobs
+    recover_rate_limit_paused_jobs(conn)
+
     with conn:
         # Load executable repos once — exclude discuss_only and repos without bare_repo_path
         executable_repos = _get_executable_repos()
