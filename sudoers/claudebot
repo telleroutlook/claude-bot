@@ -1,0 +1,33 @@
+# /etc/sudoers.d/claudebot — passwordless systemctl for claude-bot services.
+#
+# Allows the claudebot user to query known claude-bot systemd units without a
+# password prompt.  This is required by db.preflight() → _check_capabilities().
+#
+# Only read-only verbs (is-active, is-enabled) are permitted.  Service restart
+# and management are handled by systemd units that run as root directly
+# (claude-watchdog.service, claude-self-update.service), so they never need
+# sudo delegation to the claudebot account.
+#
+# IMPORTANT: do NOT use wildcards here — only explicitly listed units are allowed.
+# Installed by deploy.sh (step 7b).  Must be mode 0440 and owned root:root.
+claudebot ALL=(root) NOPASSWD: \
+    /usr/bin/systemctl is-active claude-scheduler.service, \
+    /usr/bin/systemctl is-active claude-patrol.service, \
+    /usr/bin/systemctl is-active claude-watchdog.service, \
+    /usr/bin/systemctl is-active claude-status.service, \
+    /usr/bin/systemctl is-active claude-self-update.service, \
+    /usr/bin/systemctl is-active claude-webhook.service, \
+    /usr/bin/systemctl is-active claude-feishu-bot.service, \
+    /usr/bin/systemctl is-active claude-worker@1.service, \
+    /usr/bin/systemctl is-active claude-worker@2.service, \
+    /usr/bin/systemctl is-active claude-worker@3.service, \
+    /usr/bin/systemctl is-enabled claude-scheduler.service, \
+    /usr/bin/systemctl is-enabled claude-patrol.service, \
+    /usr/bin/systemctl is-enabled claude-watchdog.service, \
+    /usr/bin/systemctl is-enabled claude-status.service, \
+    /usr/bin/systemctl is-enabled claude-self-update.service, \
+    /usr/bin/systemctl is-enabled claude-webhook.service, \
+    /usr/bin/systemctl is-enabled claude-feishu-bot.service, \
+    /usr/bin/systemctl is-enabled claude-worker@1.service, \
+    /usr/bin/systemctl is-enabled claude-worker@2.service, \
+    /usr/bin/systemctl is-enabled claude-worker@3.service
