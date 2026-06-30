@@ -42,10 +42,12 @@ LOG_DIR="${SELF_UPDATE_LOG_DIR:-/srv/claude-bot/watchdog}"
 LOG_FILE="${SELF_UPDATE_LOG_FILE:-$LOG_DIR/self-update.log}"
 STATE_FILE="${SELF_UPDATE_STATE_FILE:-$LOG_DIR/self-update.last}"   # epoch of last SUCCESSFUL deploy
 DEPLOYED_HEAD_FILE="${SELF_UPDATE_DEPLOYED_HEAD_FILE:-$LOG_DIR/self-update.deployed-head}"  # commit hash of last deployed code
+STALL_FILE="${SELF_UPDATE_STALL_FILE:-$LOG_DIR/self-update.stall}"   # epoch when consecutive gate skips began
 LOCK_FILE="${SELF_UPDATE_LOCK_FILE:-$LOG_DIR/self-update.lock}"
 ALERT_REPO="${SELF_UPDATE_ALERT_REPO:-telleroutlook/claude-bot}"
 SNAPSHOT_KEEP="${SELF_UPDATE_SNAPSHOT_KEEP:-5}"
 ANTIFLAP_SEC="${SELF_UPDATE_ANTIFLAP_SEC:-600}"      # 10 minutes
+STALL_FORCE_SEC="${SELF_UPDATE_STALL_FORCE_SEC:-3600}"  # 1 hour: force-deploy after this many seconds of consecutive gate blocks
 RESTART_WAIT="${SELF_UPDATE_RESTART_WAIT:-30}"
 LOW_PRIORITY_CEIL="${SELF_UPDATE_LOW_PRIORITY_CEIL:-50}"   # priority < this is "low"
 
@@ -146,6 +148,78 @@ check_gate() {
     fi
 
     log "GATE OK: idle and healthy — proceeding"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Staleness fallback (issue #67)
+# ---------------------------------------------------------------------------
+# When the deploy gate blocks every cycle for an extended period (e.g. a
+# provider is persistently rate-limited, or low-priority jobs continuously
+# queue), the bot may never self-update.  After STALL_FORCE_SEC seconds of
+# consecutive gate blocks we bypass the "soft" gates (low-priority pending
+# jobs, provider status, anti-flap) while still enforcing the "hard" safety
+# gates: no running jobs and no active self-edit locks.
+
+record_gate_skip() {
+    # Write the current epoch to STALL_FILE only on the FIRST consecutive
+    # skip.  Subsequent skips leave the file untouched so it records when the
+    # stall began.
+    if [ ! -f "$STALL_FILE" ]; then
+        date +%s > "$STALL_FILE"
+        log "STALL: first consecutive gate skip recorded"
+    fi
+}
+
+clear_gate_skip() {
+    # Remove the stall marker when the gate passes or a deploy succeeds.
+    rm -f "$STALL_FILE"
+}
+
+stall_duration() {
+    # Echo the number of seconds the gate has been consecutently blocked,
+    # or 0 if not stalled.
+    if [ ! -f "$STALL_FILE" ]; then echo 0; return; fi
+    local since now
+    since=$(cat "$STALL_FILE" 2>/dev/null || echo 0)
+    case "$since" in ''|*[!0-9]*) echo 0; return ;; esac
+    now=$(date +%s)
+    echo $(( now - since ))
+}
+
+check_gate_force() {
+    # Reduced gate for the staleness fallback.  Only the truly dangerous
+    # conditions block a forced deploy:
+    #   1. No jobs in 'running' state (restarting mid-job is unsafe).
+    #   2. No active self-edit locks (swapping code under an editor is unsafe).
+    #   3. DB must be queryable (fail-closed).
+    #
+    # Soft gates intentionally bypassed:
+    #   - low-priority pending/fixing jobs
+    #   - provider_account_state != 'ok'
+    #   - anti-flap cooldown
+
+    local n
+
+    # 1. No jobs in 'running' state.
+    n=$(_count "SELECT COUNT(*) FROM jobs WHERE state='running';")
+    if [ "$n" = "ERR" ]; then
+        log "GATE FORCE FAIL (fail-closed): cannot query running jobs from $DB_PATH"
+        return 1
+    fi
+    if [ "$n" -gt 0 ]; then
+        log "GATE FORCE SKIP: $n job(s) in running state"
+        return 1
+    fi
+
+    # 2. No active self-edit locks.
+    n=$(_count "SELECT COUNT(*) FROM self_edit_locks WHERE status='active';")
+    if [ "$n" != "ERR" ] && [ "$n" -gt 0 ]; then
+        log "GATE FORCE SKIP: $n active self-edit lock(s)"
+        return 1
+    fi
+
+    log "GATE FORCE OK: hard gates pass — forcing deploy after stall"
     return 0
 }
 
@@ -427,7 +501,25 @@ main() {
 
     # --- Step 3: deploy gate -----------------------------------------------
     if ! check_gate; then
-        return 0
+        # Record the start of a consecutive gate-skip streak.
+        record_gate_skip
+        local dur
+        dur=$(stall_duration)
+        if [ "$dur" -ge "$STALL_FORCE_SEC" ]; then
+            log "STALL WARNING: gates have blocked for ${dur}s (>= ${STALL_FORCE_SEC}s) — attempting force deploy (bypasses soft gates)"
+            if check_gate_force; then
+                log "STALL FORCE: proceeding with forced deploy after ${dur}s stall"
+            else
+                log "STALL: force deploy blocked by hard gates — will retry next cycle"
+                return 0
+            fi
+        else
+            log "STALL: gates blocked for ${dur}s (< ${STALL_FORCE_SEC}s) — will retry next cycle"
+            return 0
+        fi
+    else
+        # Gate passed normally — clear any stall marker.
+        clear_gate_skip
     fi
 
     # --- Step 4: deploy -----------------------------------------------------
