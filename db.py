@@ -611,6 +611,14 @@ def write_status(conn: sqlite3.Connection):
               AND DATE(created_at)=DATE('now')
         """).fetchone()[0]
         status["review_parse_failures"] = review_parse_failures
+        # Daily hard token usage (issue #36)
+        daily_hard_tokens = conn.execute("""
+            SELECT COALESCE(SUM(token_input + token_output), 0) FROM jobs
+            WHERE model_tier = 'hard'
+              AND DATE(started_at) = DATE('now')
+              AND state NOT IN ('pending','rate_limit_paused','quota_exhausted','provider_blocked')
+        """).fetchone()[0]
+        status["daily_hard_tokens_used"] = daily_hard_tokens
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
             json.dump(status, f, indent=2)
         # Fire Feishu alert if review parse failures exceed threshold (issue #34)

@@ -192,7 +192,8 @@ MAX_REVIEW_RETRIES = int(os.environ.get("MAX_REVIEW_RETRIES", "2"))
 
 MAX_TOTAL_JOBS_PER_DAY = int(os.environ.get("MAX_TOTAL_JOBS_PER_DAY", "6"))
 MAX_NORMAL_JOBS_PER_DAY = int(os.environ.get("MAX_NORMAL_JOBS_PER_DAY", "5"))
-MAX_HARD_JOBS_PER_DAY = int(os.environ.get("MAX_HARD_JOBS_PER_DAY", "1"))
+MAX_HARD_JOBS_PER_DAY = int(os.environ.get("MAX_HARD_JOBS_PER_DAY", "50"))
+DAILY_HARD_TOKEN_BUDGET = int(os.environ.get("DAILY_HARD_TOKEN_BUDGET", "2000000"))
 MAX_ULTRACODE_JOBS_PER_DAY = int(os.environ.get("MAX_ULTRACODE_JOBS_PER_DAY", "0"))
 JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 45 min
 TOKEN_ALERT_THRESHOLD = int(os.environ.get("TOKEN_ALERT_THRESHOLD", "80000"))
@@ -293,6 +294,17 @@ def daily_job_count(conn: sqlite3.Connection, model_tier: str | None = None) -> 
             WHERE DATE(started_at)=DATE('now')
               AND state NOT IN ('pending','rate_limit_paused','quota_exhausted','provider_blocked')
         """).fetchone()
+    return row[0] if row else 0
+
+
+def daily_hard_tokens_used(conn: sqlite3.Connection) -> int:
+    """Return total tokens consumed by hard-tier jobs started today (primary cost throttle)."""
+    row = conn.execute("""
+        SELECT COALESCE(SUM(token_input + token_output), 0) FROM jobs
+        WHERE model_tier = 'hard'
+          AND DATE(started_at) = DATE('now')
+          AND state NOT IN ('pending','rate_limit_paused','quota_exhausted','provider_blocked')
+    """).fetchone()
     return row[0] if row else 0
 
 
@@ -1538,8 +1550,12 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
         _skipped_ids = []
         while True:
             skip_reason = None
-            if row["model_tier"] == "hard" and daily_job_count(conn, "hard") >= MAX_HARD_JOBS_PER_DAY:
-                skip_reason = "hard cap reached (%d)" % MAX_HARD_JOBS_PER_DAY
+            if row["model_tier"] == "hard":
+                _hard_tokens = daily_hard_tokens_used(conn)
+                if _hard_tokens >= DAILY_HARD_TOKEN_BUDGET:
+                    skip_reason = "hard token budget reached (%d/%d tokens)" % (_hard_tokens, DAILY_HARD_TOKEN_BUDGET)
+                elif daily_job_count(conn, "hard") >= MAX_HARD_JOBS_PER_DAY:
+                    skip_reason = "hard job-count safety net reached (%d)" % MAX_HARD_JOBS_PER_DAY
             elif row["model_tier"] == "normal" and daily_job_count(conn, "normal") >= MAX_NORMAL_JOBS_PER_DAY:
                 skip_reason = "normal cap reached (%d)" % MAX_NORMAL_JOBS_PER_DAY
             if skip_reason is None:
