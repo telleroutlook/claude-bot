@@ -961,14 +961,14 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         if branch_already_has_commits:
             amend_wip_and_push(worktree_path, title, issue_number, branch, base_branch)
         else:
-            commit_and_push(worktree_path, title, issue_number, branch, base_branch)
+            ok = commit_and_push(worktree_path, title, issue_number, branch, base_branch)
+            if not ok:
+                mark_blocked(
+                    conn, job_id, "No changes produced by Claude",
+                    stage="empty_diff_detected",
+                )
+                return
     except RuntimeError as e:
-        if "No changes staged" in str(e):
-            mark_blocked(
-                conn, job_id, "No changes produced by Claude",
-                stage="empty_diff_detected",
-            )
-            return
         if "Rebase conflict" in str(e):
             log.warning("Rebase conflict on push, scheduling retry: %s", str(e)[:200])
             mark_failed(conn, job_id, str(e)[:2000])
@@ -1061,7 +1061,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             wip_checkpoint(worktree_path, issue_number)
             handle_provider_error(conn, job_id, "zai-glm", model_tier, _ci_fix_out)
             return
-        commit_and_push(worktree_path, f"{title} (ci-fix-{remote_ci_retries})", issue_number, branch, base_branch)
+        ok = commit_and_push(worktree_path, f"{title} (ci-fix-{remote_ci_retries})", issue_number, branch, base_branch)
+        if not ok:
+            log.warning("CI fix attempt %d produced no changes — skipping push and breaking retry loop", remote_ci_retries)
+            break
         head_sha = get_pr_head_sha(repo, pr_number)
         conn.execute("UPDATE jobs SET pr_head_sha=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                      (head_sha, job_id))
