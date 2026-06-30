@@ -476,8 +476,14 @@ def merge_pr(repo: str, pr_number: str, head_sha: str):
 
 
 def verify_main_after_merge(repo: str, base_branch: str, test_cmds: list[str],
-                             bare_repo_path: str, pr_number: str) -> bool:
-    """Pull main and run tests. If they fail, revert the PR."""
+                             bare_repo_path: str, pr_number: str) -> tuple[bool, str]:
+    """Pull main and run tests. If they fail, revert the PR.
+
+    Returns:
+        (ok, failure_output) — ok is True when main is healthy.
+        When ok is False, failure_output contains the test failure output
+        so the caller can re-queue the job with that context.
+    """
     from claude_ops import run_local_tests
     tmp_path = f"/tmp/verify-main-{repo.replace('/', '_')}-{int(time.time())}"
     try:
@@ -489,7 +495,7 @@ def verify_main_after_merge(repo: str, base_branch: str, test_cmds: list[str],
         git(["worktree", "add", tmp_path, base_branch], git_dir=bare_repo_path)
 
         if not test_cmds:
-            return True
+            return True, ""
 
         ok, output = run_local_tests(test_cmds, tmp_path)
         if not ok:
@@ -504,12 +510,12 @@ def verify_main_after_merge(repo: str, base_branch: str, test_cmds: list[str],
                 log.warning("Auto-reverted PR #%s", pr_number)
             except Exception as e:
                 log.error("Could not auto-revert: %s", e)
-            return False
+            return False, output[:2000]
         log.info("Main branch health check passed after merging PR #%s", pr_number)
-        return True
+        return True, ""
     except Exception as e:
         log.warning("Main branch health check error: %s", e)
-        return True  # fail open — don't revert on infrastructure errors
+        return True, ""  # fail open — don't revert on infrastructure errors
     finally:
         try:
             git(["worktree", "remove", "--force", tmp_path],
