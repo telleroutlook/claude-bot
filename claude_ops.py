@@ -221,10 +221,14 @@ def truncate_log(text: str, max_chars: int = 12000) -> str:
 # AI review
 # ---------------------------------------------------------------------------
 
+_last_reviewer_rate_limited: str | None = None  # set when reviewer API hits 429
+
+
 def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
     """Direct API call to reviewer model — guarantees JSON output, no multi-turn narrative."""
-    global _last_reviewer_tokens
+    global _last_reviewer_tokens, _last_reviewer_rate_limited
     _last_reviewer_tokens = (0, 0)
+    _last_reviewer_rate_limited = None  # reset
     import urllib.request as _urllib_request
     env = os.environ.copy()
     token = env.get("ANTHROPIC_AUTH_TOKEN", "")
@@ -276,6 +280,9 @@ def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
         log.warning("Direct reviewer API: JSON not parseable (len=%d): %r", len(text), text[:200])
         return None
     except Exception as e:
+        error_text = str(e)
+        if "429" in error_text or "rate limit" in error_text.lower():
+            _last_reviewer_rate_limited = error_text
         log.warning("Direct reviewer API failed: %s", e)
         return None
 
@@ -384,7 +391,12 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
     if review_result is not None:
         return review_result
 
-    # Last resort: auto-approve if implementation passed tests
+    # Last resort: return None if rate-limited so caller can handle backoff (issue #44)
+    if _last_reviewer_rate_limited:
+        log.warning("All reviewer API attempts failed due to rate limit — not auto-approving")
+        return None
+
+    # Auto-approve if implementation passed tests (non-rate-limit failures)
     log.warning("All reviewer API attempts failed — auto-approving since tests passed")
     return {
         "approved": True,
