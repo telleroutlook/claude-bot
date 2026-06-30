@@ -1418,21 +1418,47 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                 return None
             row = row2
 
-        # Daily cap checks
+        # Daily cap checks (total — applies to all tiers)
         if daily_job_count(conn) >= MAX_TOTAL_JOBS_PER_DAY:
             log.info("Daily total job cap reached (%d)", MAX_TOTAL_JOBS_PER_DAY)
             return None
-        if row["model_tier"] == "hard" and daily_job_count(conn, "hard") >= MAX_HARD_JOBS_PER_DAY:
-            log.info("Daily hard job cap reached (%d)", MAX_HARD_JOBS_PER_DAY)
-            return None
-        if row["model_tier"] == "normal" and daily_job_count(conn, "normal") >= MAX_NORMAL_JOBS_PER_DAY:
-            log.info("Daily normal job cap reached (%d)", MAX_NORMAL_JOBS_PER_DAY)
-            return None
 
-        # High-peak window: skip hard/deep jobs
-        if is_high_peak() and row["model_tier"] == "hard":
-            log.info("High-peak window active, skipping hard job %d", row["id"])
-            return None
+        # Per-tier cap & high-peak checks: skip blocked jobs and scan for
+        # lower-tier alternatives instead of returning None (issue #31).
+        # Stop after scanning all pending jobs once.
+        _skipped_ids = []
+        while True:
+            skip_reason = None
+            if row["model_tier"] == "hard" and daily_job_count(conn, "hard") >= MAX_HARD_JOBS_PER_DAY:
+                skip_reason = "hard cap reached (%d)" % MAX_HARD_JOBS_PER_DAY
+            elif row["model_tier"] == "normal" and daily_job_count(conn, "normal") >= MAX_NORMAL_JOBS_PER_DAY:
+                skip_reason = "normal cap reached (%d)" % MAX_NORMAL_JOBS_PER_DAY
+            elif is_high_peak() and row["model_tier"] == "hard":
+                skip_reason = "high-peak window active"
+
+            if skip_reason is None:
+                break  # current candidate passes per-tier checks
+
+            _skipped_ids.append(row["id"])
+            log.info(
+                "Skipping job %d (tier=%s, reason=%s) — scanning for lower-tier alternative",
+                row["id"], row["model_tier"], skip_reason,
+            )
+
+            _exclude_ph = ",".join("?" * len(_skipped_ids))
+            _next_row = conn.execute(f"""
+                SELECT * FROM jobs
+                WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+                  AND id NOT IN ({_exclude_ph})
+                  AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                  AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
+                ORDER BY priority ASC, created_at ASC
+                LIMIT 1
+            """, _skipped_ids).fetchone()
+
+            if _next_row is None:
+                return None  # no more candidates
+            row = _next_row
 
         conn.execute("""
             UPDATE jobs SET state='running', stage='claimed',
