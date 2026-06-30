@@ -1,0 +1,10 @@
+[Unit]
+Description=Claude Bot Discussion Responder — replies to external discussion comments
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=claudebot
+WorkingDirectory=/srv/claude-bot
+EnvironmentFile=/etc/claude-bot/claude-bot.env
+ExecStart=/usr/bin/python3 /srv/claude-bot/discussion_responder.py

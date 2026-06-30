@@ -17,6 +17,7 @@ Autonomous GitHub development bot powered by Claude Code + Z.AI GLM.
 scheduler.py        Poll GitHub, enqueue jobs, AI priority + dependency analysis
 worker.py           Claim jobs, run Claude Code, test, PR, review, merge
 patrol.py           Idle-time code review / research / iteration patrol + self-introspection
+discussion_responder.py  Replies to external GitHub Discussions comments with full org context (opus)
 bin/
   bash-guard.sh     PreToolUse hook — blocks git push, publish, ssh, secrets
   watchdog.sh       Service monitor + daily token report

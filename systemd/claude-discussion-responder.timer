@@ -1,0 +1,13 @@
+[Unit]
+Description=Claude Bot Discussion Responder Timer
+Requires=claude-discussion-responder.service
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+RandomizedDelaySec=2min
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
