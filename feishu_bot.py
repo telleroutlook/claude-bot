@@ -1043,7 +1043,11 @@ def handle_message(event: dict, message_id: str):
     elif intent in ("query_status", "query_queue"):
         # AI can add extra context via "response" field, or fall back to raw summary
         ai_response = parsed.get("response", "").strip()
-        reply_message(message_id, ai_response if ai_response else queue_summary)
+        response = ai_response if ai_response else queue_summary
+        pending_info = _get_pending_suggestions_info(chat_id)
+        if pending_info:
+            response += pending_info
+        reply_message(message_id, response)
 
     elif intent == "query_detail":
         # AI answered a specific question in the "response" field
@@ -1209,9 +1213,99 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------------
-# Patrol pending suggestions — stored per chat so user can reply with numbers
+# Patrol pending suggestions — persisted to SQLite so they survive restarts
 # ---------------------------------------------------------------------------
-_pending_patrol_suggestions: dict[str, list[dict]] = {}  # chat_id → [{repo, title, body}, ...]
+
+
+def _get_patrol_db():
+    """Get a DB connection with patrol_pending table ensured."""
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS patrol_pending (
+            chat_id TEXT PRIMARY KEY,
+            suggestions_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    return conn
+
+
+def _save_patrol_suggestions(chat_id: str, suggestions: list[dict]):
+    """Save patrol suggestions to SQLite for persistence across restarts."""
+    try:
+        conn = _get_patrol_db()
+        conn.execute(
+            "INSERT OR REPLACE INTO patrol_pending(chat_id, suggestions_json, created_at) VALUES(?, ?, CURRENT_TIMESTAMP)",
+            (chat_id, json.dumps(suggestions, ensure_ascii=False))
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log.warning("Failed to save patrol suggestions: %s", e)
+
+
+def _load_patrol_suggestions(chat_id: str) -> list[dict]:
+    """Load patrol suggestions from SQLite. Returns empty list if none."""
+    try:
+        conn = _get_patrol_db()
+        row = conn.execute(
+            "SELECT suggestions_json FROM patrol_pending WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        conn.close()
+        if row:
+            return json.loads(row[0])
+        return []
+    except Exception as e:
+        log.warning("Failed to load patrol suggestions: %s", e)
+        return []
+
+
+def _delete_patrol_suggestions(chat_id: str):
+    """Delete patrol suggestions from SQLite after handling."""
+    try:
+        conn = _get_patrol_db()
+        conn.execute("DELETE FROM patrol_pending WHERE chat_id=?", (chat_id,))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log.warning("Failed to delete patrol suggestions: %s", e)
+
+
+def _expire_old_patrol_suggestions():
+    """Delete patrol suggestions older than 24 hours."""
+    try:
+        conn = _get_patrol_db()
+        cur = conn.execute(
+            "DELETE FROM patrol_pending WHERE created_at < datetime('now', '-24 hours')"
+        )
+        deleted = cur.rowcount
+        conn.commit()
+        conn.close()
+        if deleted:
+            log.info("Expired %d old patrol suggestions (>24h)", deleted)
+    except Exception as e:
+        log.warning("Failed to expire old patrol suggestions: %s", e)
+
+
+def _get_pending_suggestions_info(chat_id: str) -> str:
+    """Return summary string about pending suggestions for status display."""
+    try:
+        conn = _get_patrol_db()
+        row = conn.execute(
+            "SELECT suggestions_json, created_at FROM patrol_pending WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        conn.close()
+        if row:
+            suggestions = json.loads(row[0])
+            count = len(suggestions)
+            created = row[1]
+            time_str = created[11:16] if len(created) >= 16 else created[:5]
+            return f"\n\n📬 有 {count} 条 patrol 建议等待你的确认（最新发送于 {time_str}）"
+        return ""
+    except Exception as e:
+        log.debug("Failed to get pending suggestions info: %s", e)
+        return ""
 
 
 def send_patrol_card(repo: str, repo_full: str, suggestions: list[dict]):
@@ -1229,11 +1323,11 @@ def send_patrol_card(repo: str, repo_full: str, suggestions: list[dict]):
     repo_short = repo_full.split("/")[-1]
     top = suggestions[:3]
 
-    # Store for later retrieval when user replies
-    _pending_patrol_suggestions[chat_id] = [
+    # Store for later retrieval when user replies — persisted to SQLite
+    _save_patrol_suggestions(chat_id, [
         {"repo": repo_full, "title": s.get("title",""), "body": s.get("body","")}
         for s in top
-    ]
+    ])
 
     # Build plain text message — no card, no callback needed
     lines = [f"💡 **Patrol 建议 — {repo_short}**\n"]
@@ -1256,23 +1350,28 @@ def send_patrol_card(repo: str, repo_full: str, suggestions: list[dict]):
 
 def _handle_patrol_reply(raw_text: str, chat_id: str, message_id: str):
     """Handle numbered replies to patrol suggestions. Returns True if handled."""
-    suggestions = _pending_patrol_suggestions.get(chat_id, [])
-    if not suggestions:
-        return False
-
     lower = raw_text.strip().lower()
 
-    # Skip all
+    # Skip all — only handle if there are pending suggestions
     if lower in ("跳过", "skip", "no", "不", "不用", "算了"):
-        _pending_patrol_suggestions.pop(chat_id, None)
-        reply_message(message_id, "⏭ 已忽略所有 Patrol 建议。")
-        return True
+        suggestions = _load_patrol_suggestions(chat_id)
+        if suggestions:
+            _delete_patrol_suggestions(chat_id)
+            reply_message(message_id, "⏭ 已忽略所有 Patrol 建议。")
+            return True
+        return False  # not a patrol reply if no suggestions pending
 
     # Number selection: 1, 2, 3 or "1和2" or "1,2"
     import re as _re
     numbers = [int(n) for n in _re.findall(r'\b([123])\b', raw_text)]
     if not numbers:
         return False  # not a patrol reply, let normal AI handle it
+
+    suggestions = _load_patrol_suggestions(chat_id)
+    if not suggestions:
+        # No pending suggestions — friendly reply instead of confusing AI
+        reply_message(message_id, "📭 暂无待处理的 patrol 建议。下次 patrol 运行后我会发给你最新的建议。")
+        return True
 
     results = []
     for n in set(numbers):
@@ -1285,13 +1384,14 @@ def _handle_patrol_reply(raw_text: str, chat_id: str, message_id: str):
             else:
                 results.append(f"❌ {repo_short}: 创建失败 — {url[:100]}")
 
-    _pending_patrol_suggestions.pop(chat_id, None)
+    _delete_patrol_suggestions(chat_id)
     if results:
         reply_message(message_id, "🚀 **已加入开发队列：**\n\n" + "\n\n".join(results))
     return True
 
 
 if __name__ == "__main__":
+    _expire_old_patrol_suggestions()
     log.info("Feishu bot server on :%d (card JSON 2.0)", PORT)
     with http.server.HTTPServer(("0.0.0.0", PORT), Handler) as httpd:
         httpd.serve_forever()
