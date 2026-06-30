@@ -1414,49 +1414,40 @@ def scheduler_loop():
             new_external_ids: set[int] = set()
             new_jobs_per_repo: dict[str, int] = {}
 
-            # Skip GitHub API scan if queue already has many pending jobs
-            # (webhook will handle new issues; polling is redundant when busy)
-            current_pending = conn.execute(
-                "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing','running','reviewing')"
-            ).fetchone()[0]
+            for repo_cfg in repos:
+                repo = repo_cfg["repo"]
+                org = org_from_repo(repo)
+                label = repo_cfg.get("enqueue_label", "claude")
+                try:
+                    issues = gh_issue_list(repo, label)
+                    log.info("Repo %s: %d open issue(s) with label '%s'", repo, len(issues), label)
+                    for issue in issues:
+                        author_login = (issue.get("author") or {}).get("login", "")
+                        author_is_member = is_org_member(org, author_login) if author_login else True
 
-            if current_pending >= 15:
-                log.info("Queue depth %d >= 15 — skipping GitHub scan this cycle", current_pending)
-            else:
-                for repo_cfg in repos:
-                    repo = repo_cfg["repo"]
-                    org = org_from_repo(repo)
-                    label = repo_cfg.get("enqueue_label", "claude")
-                    try:
-                        issues = gh_issue_list(repo, label)
-                        log.info("Repo %s: %d open issue(s) with label '%s'", repo, len(issues), label)
-                        for issue in issues:
-                            author_login = (issue.get("author") or {}).get("login", "")
-                            author_is_member = is_org_member(org, author_login) if author_login else True
+                        job_id = upsert_job(conn, repo, issue, repo_cfg, author_login, author_is_member)
 
-                            job_id = upsert_job(conn, repo, issue, repo_cfg, author_login, author_is_member)
-
-                            if job_id is not None:
-                                labels = [lbl["name"] for lbl in issue.get("labels", [])]
-                                label_set = set(labels)
-                                model_tier, _, _ = determine_tiers(label_set, repo_cfg)
-                                if author_is_member:
-                                    new_member_jobs.append({
-                                        "job_id": job_id, "repo": repo,
-                                        "issue_number": issue["number"],
-                                        "title": issue["title"],
-                                        "body": issue.get("body") or "",
-                                        "labels": labels, "model_tier": model_tier,
-                                    })
-                                    # Fix 10: track new jobs per repo for first-batch dep analysis
-                                    repo_count = new_jobs_per_repo.get(repo, 0) + 1
-                                    new_jobs_per_repo[repo] = repo_count
-                                    if repo_count >= 2:
-                                        _repos_needing_dep_reanalysis.add(repo)
-                                else:
-                                    new_external_ids.add(job_id)
-                    except Exception:
-                        log.exception("Error processing repo %s", repo)
+                        if job_id is not None:
+                            labels = [lbl["name"] for lbl in issue.get("labels", [])]
+                            label_set = set(labels)
+                            model_tier, _, _ = determine_tiers(label_set, repo_cfg)
+                            if author_is_member:
+                                new_member_jobs.append({
+                                    "job_id": job_id, "repo": repo,
+                                    "issue_number": issue["number"],
+                                    "title": issue["title"],
+                                    "body": issue.get("body") or "",
+                                    "labels": labels, "model_tier": model_tier,
+                                })
+                                # Fix 10: track new jobs per repo for first-batch dep analysis
+                                repo_count = new_jobs_per_repo.get(repo, 0) + 1
+                                new_jobs_per_repo[repo] = repo_count
+                                if repo_count >= 2:
+                                    _repos_needing_dep_reanalysis.add(repo)
+                            else:
+                                new_external_ids.add(job_id)
+                except Exception:
+                    log.exception("Error processing repo %s", repo)
             rate_limited = provider_is_rate_limited(conn)
 
             if new_member_jobs and not rate_limited:
