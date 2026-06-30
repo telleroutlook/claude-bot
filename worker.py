@@ -1327,7 +1327,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
         placeholders = ",".join("?" * len(executable_repos))
         row = conn.execute(f"""
             SELECT * FROM jobs
-            WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+            WHERE state IN ('pending','fixing','remote_ci_failed','review_failed','reviewing')
               AND repo IN ({placeholders})
               AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
               AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
@@ -1362,7 +1362,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                 other_ph = ",".join("?" * len(other_repos))
                 alt_row = conn.execute(f"""
                     SELECT * FROM jobs
-                    WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+                    WHERE state IN ('pending','fixing','remote_ci_failed','review_failed','reviewing')
                       AND repo IN ({other_ph})
                       AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
                       AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
@@ -1400,7 +1400,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                 # Fix 2: find next eligible job instead of returning None immediately
                 row = conn.execute("""
                     SELECT * FROM jobs
-                    WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+                    WHERE state IN ('pending','fixing','remote_ci_failed','review_failed','reviewing')
                       AND id != ?
                       AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
                       AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
@@ -1436,7 +1436,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
             _ph = ",".join("?" * len(_exec_repos)) if _exec_repos else "''"
             row2 = conn.execute(f"""
                 SELECT j.* FROM jobs j
-                WHERE j.state IN ('pending','fixing','remote_ci_failed','review_failed')
+                WHERE j.state IN ('pending','fixing','remote_ci_failed','review_failed','reviewing')
                   AND j.repo IN ({_ph})
                   AND (j.next_retry_at IS NULL OR j.next_retry_at <= datetime('now'))
                   AND (j.lease_expires_at IS NULL OR j.lease_expires_at < datetime('now'))
