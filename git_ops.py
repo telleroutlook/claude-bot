@@ -225,6 +225,63 @@ def is_issue_still_open(repo: str, issue_number: int) -> bool:
     return True  # fail open
 
 
+def branch_has_commits_ahead(worktree_path: str, base_branch: str) -> bool:
+    """Return True if HEAD on the current branch has commits ahead of origin/<base_branch>.
+
+    This detects the case where a previous WIP checkpoint already committed changes
+    to the branch, so the implementer step can be safely skipped on retry.
+    """
+    # Ensure we have a fresh view of origin
+    subprocess.run(["git", "fetch", "origin", base_branch], capture_output=True,
+                   text=True, cwd=worktree_path, timeout=30)
+    result = subprocess.run(
+        ["git", "rev-list", "--count", f"HEAD...origin/{base_branch}", "--right-only"],
+        capture_output=True, text=True, cwd=worktree_path, timeout=30,
+    )
+    if result.returncode != 0:
+        return False
+    try:
+        return int(result.stdout.strip()) > 0
+    except (ValueError, TypeError):
+        return False
+
+
+def amend_wip_and_push(worktree_path: str, title: str, issue_number: int,
+                        branch: str, base_branch: str = "main"):
+    """Amend the existing WIP commit with a proper message and push.
+
+    Used when the branch already has commits from a previous WIP checkpoint,
+    so there's nothing new to stage but we still need a clean commit message.
+    """
+    git(["commit", "--amend", "-m",
+         f"fix: {title} (#{issue_number})\n\nCloses #{issue_number}"],
+        cwd=worktree_path)
+
+    if DRY_RUN:
+        log.info("[DRY_RUN] Would push branch %s — skipping", branch)
+        return
+
+    result = subprocess.run(
+        ["git", "push", "-u", "origin", branch, "--force"],
+        capture_output=True, text=True, cwd=worktree_path, timeout=60,
+    )
+    if result.returncode != 0:
+        log.warning("Push failed, attempting rebase: %s", result.stderr.strip()[:200])
+        git(["fetch", "origin"], cwd=worktree_path, check=False)
+        rebase_result = subprocess.run(
+            ["git", "rebase", f"origin/{base_branch}"],
+            capture_output=True, text=True, cwd=worktree_path, timeout=60,
+        )
+        if rebase_result.returncode != 0:
+            git(["rebase", "--abort"], cwd=worktree_path, check=False)
+            raise RuntimeError(
+                f"Rebase conflict on {branch} against origin/{base_branch}. "
+                f"Rebase output: {rebase_result.stderr.strip()[:300]}"
+            )
+        git(["push", "-u", "origin", branch, "--force"], cwd=worktree_path)
+    log.info("Pushed branch %s (amended WIP commit)", branch)
+
+
 def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: str, base_branch: str = "main"):
     git(["add", "-A"], cwd=worktree_path)
     diff = git(["diff", "--cached", "--stat"], cwd=worktree_path)
