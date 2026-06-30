@@ -282,16 +282,18 @@ def amend_wip_and_push(worktree_path: str, title: str, issue_number: int,
     log.info("Pushed branch %s (amended WIP commit)", branch)
 
 
-def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: str, base_branch: str = "main"):
+def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: str, base_branch: str = "main") -> bool:
+    """Stage all changes, commit, and push. Returns False when nothing was staged."""
     git(["add", "-A"], cwd=worktree_path)
     diff = git(["diff", "--cached", "--stat"], cwd=worktree_path)
     if not diff.strip():
-        raise RuntimeError("No changes staged — nothing to commit")
+        log.warning("No changes staged in %s — skipping commit", worktree_path)
+        return False
     git(["commit", "-m", f"fix: {title} (#{issue_number})\n\nCloses #{issue_number}"], cwd=worktree_path)
 
     if DRY_RUN:
         log.info("[DRY_RUN] Would push branch %s — skipping", branch)
-        return
+        return True
 
     result = subprocess.run(
         ["git", "push", "-u", "origin", branch, "--force"],
@@ -313,6 +315,7 @@ def commit_and_push(worktree_path: str, title: str, issue_number: int, branch: s
             )
         git(["push", "-u", "origin", branch, "--force"], cwd=worktree_path)
     log.info("Pushed branch %s", branch)
+    return True
 
 
 def wip_checkpoint(worktree_path: str, issue_number: int):
