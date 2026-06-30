@@ -41,6 +41,7 @@ DB_PATH="${DB_PATH:-/srv/claude-bot/db.sqlite3}"
 LOG_DIR="${SELF_UPDATE_LOG_DIR:-/srv/claude-bot/watchdog}"
 LOG_FILE="${SELF_UPDATE_LOG_FILE:-$LOG_DIR/self-update.log}"
 STATE_FILE="${SELF_UPDATE_STATE_FILE:-$LOG_DIR/self-update.last}"   # epoch of last SUCCESSFUL deploy
+DEPLOYED_HEAD_FILE="${SELF_UPDATE_DEPLOYED_HEAD_FILE:-$LOG_DIR/self-update.deployed-head}"  # commit hash of last deployed code
 LOCK_FILE="${SELF_UPDATE_LOCK_FILE:-$LOG_DIR/self-update.lock}"
 ALERT_REPO="${SELF_UPDATE_ALERT_REPO:-telleroutlook/claude-bot}"
 SNAPSHOT_KEEP="${SELF_UPDATE_SNAPSHOT_KEEP:-5}"
@@ -407,8 +408,20 @@ main() {
         return 0
     fi
     if [ "$local_head" = "$remote_head" ]; then
-        log "NO-OP: HEAD already at origin/main ($local_head)"
-        return 0
+        # HEAD matches origin/main, but check whether the source repo was
+        # advanced by a manual git pull that never deployed the code to
+        # $DEPLOY_DIR.  If the last *deployed* commit differs from HEAD,
+        # we still need to deploy (issue #63).
+        local deployed_head=""
+        if [ -f "$DEPLOYED_HEAD_FILE" ]; then
+            deployed_head=$(cat "$DEPLOYED_HEAD_FILE" 2>/dev/null || echo "")
+        fi
+        if [ -n "$deployed_head" ] && [ "$deployed_head" != "$local_head" ]; then
+            log "UPDATE AVAILABLE: manual git pull advanced HEAD to $local_head but last deployed was $deployed_head"
+        else
+            log "NO-OP: HEAD already at origin/main ($local_head) and matches deployed code"
+            return 0
+        fi
     fi
     log "UPDATE AVAILABLE: local=$local_head remote=$remote_head"
 
@@ -484,6 +497,7 @@ main() {
 
     # --- Step 5: record success --------------------------------------------
     date +%s > "$STATE_FILE"
+    printf '%s' "$pulled_head" > "$DEPLOYED_HEAD_FILE"
     # Clear stale failure-dedup markers.
     find "$LOG_DIR" -name 'failed-issue.*' -mtime +14 -delete 2>/dev/null || true
     log "SUCCESS: deployed $pulled_head; all monitored services active"

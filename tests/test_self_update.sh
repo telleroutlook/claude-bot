@@ -103,6 +103,144 @@ assert_skip "$T" "active self-edit lock blocks deploy"
 T="$(mktemp -d)"; mkdir -p "$T/watchdog"
 assert_skip "$T" "missing DB fails closed (skip)"
 
+# ── Tests for issue #63: NO-OP misfire after manual git pull ──────────────
+#
+# These tests verify that self-update.sh detects when a manual `git pull`
+# advanced the source repo but the code was never actually deployed to the
+# live directory. The NO-OP check must compare HEAD against the *last
+# deployed* commit, not just HEAD vs origin/main.
+
+echo ""
+echo "── issue #63: NO-OP misfire after manual git pull ──"
+
+# Helper: create a real git repo at $1/src with two commits.
+# Sets HEAD and origin/main independently to simulate any combination.
+#
+# Outputs (as space-separated on stdout):
+#   $sha_a  $sha_b
+# Callers can split with read.
+setup_two_commits() {
+    local tmp="$1"
+    mkdir -p "$tmp/src"
+    git -C "$tmp/src" init -q
+    git -C "$tmp/src" commit --allow-empty -q -m "commit A"
+    local sha_a
+    sha_a=$(git -C "$tmp/src" rev-parse HEAD)
+    echo "file_b" > "$tmp/src/file_b"
+    git -C "$tmp/src" add file_b
+    git -C "$tmp/src" commit -q -m "commit B"
+    local sha_b
+    sha_b=$(git -C "$tmp/src" rev-parse HEAD)
+    # Create origin as a bare clone so fetch works
+    git -C "$tmp/src" clone --bare . "$tmp/src/.origin" 2>/dev/null || true
+    git -C "$tmp/src" remote remove origin 2>/dev/null || true
+    git -C "$tmp/src" remote add origin "$tmp/src/.origin" 2>/dev/null || true
+    echo "$sha_a $sha_b"
+}
+
+# Helper: set up source repo, deployed-head file, then run self-update in
+# DRY_RUN mode. Returns 0 if the script would proceed past the NO-OP check
+# (logs UPDATE AVAILABLE or reaches the gate), 1 if it NO-OPs.
+needs_deploy() {
+    local tmp="$1"
+    local deployed_sha="$2"    # may be empty string → no deployed_head file
+    local want_head="$3"       # commit we want HEAD (main) to point to
+    local want_remote="$4"      # commit we want origin/main to point to
+
+    # Create repo with two real commits, then position HEAD/origin
+    local shas sha_a sha_b
+    shas=$(setup_two_commits "$tmp")
+    read -r sha_a sha_b <<< "$shas"
+
+    # Map symbolic names to actual SHAs
+    case "$deployed_sha" in A) deployed_sha="$sha_a" ;; B) deployed_sha="$sha_b" ;; esac
+    case "$want_head" in A) want_head="$sha_a" ;; B) want_head="$sha_b" ;; esac
+    case "$want_remote" in A) want_remote="$sha_a" ;; B) want_remote="$sha_b" ;; esac
+
+    # Write the deployed-head file (or ensure it doesn't exist)
+    if [ -n "$deployed_sha" ]; then
+        printf '%s' "$deployed_sha" > "$tmp/watchdog/self-update.deployed-head"
+    else
+        rm -f "$tmp/watchdog/self-update.deployed-head"
+    fi
+
+    # Push both refs to the bare "origin" so fetch can see them
+    git -C "$tmp/src/.origin" update-ref refs/heads/main "$want_remote"
+
+    # Set local HEAD
+    git -C "$tmp/src" checkout -q -b main 2>/dev/null || true
+    git -C "$tmp/src" reset --hard "$want_head" 2>/dev/null
+
+    # Run self-update.sh in DRY_RUN and capture log
+    local log_output
+    log_output=$(
+        (
+            set -euo pipefail
+            export DRY_RUN=1
+            export DB_PATH="$tmp/db.sqlite3"
+            export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+            export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+            export SELF_UPDATE_STATE_FILE="$tmp/watchdog/self-update.last"
+            export SELF_UPDATE_DEPLOYED_HEAD_FILE="$tmp/watchdog/self-update.deployed-head"
+            export SELF_UPDATE_LOCK_FILE="$tmp/watchdog/self-update.lock"
+            export SELF_UPDATE_SRC_REPO="$tmp/src"
+            export SELF_UPDATE_DEPLOY_DIR="$tmp/deploy"
+            export SELF_UPDATE_ANTIFLAP_SEC=0
+            # shellcheck source=/dev/null
+            source "$SCRIPT"
+            main
+        ) 2>&1 || true
+    )
+
+    # If the log contains "NO-OP" → does NOT need deploy
+    if echo "$log_output" | grep -q "NO-OP"; then
+        return 1
+    fi
+    return 0
+}
+
+# 11. HEAD == origin/main, no deployed_head file → NO-OP.
+T="$(setup)"
+if needs_deploy "$T" "" "A" "A"; then
+    bad "HEAD==remote, no deployed_head file → should NO-OP"
+else
+    ok "HEAD==remote, no deployed_head file → NO-OP"
+fi
+
+# 12. HEAD == origin/main but deployed_head differs → UPDATE (manual pull).
+#    This is the core bug: manual git pull advanced HEAD without deploying.
+T="$(setup)"
+if needs_deploy "$T" "A" "B" "B"; then
+    ok "HEAD==remote, deployed_head differs → deploys (manual pull detected)"
+else
+    bad "HEAD==remote, deployed_head differs → should deploy"
+fi
+
+# 13. HEAD == origin/main and deployed_head == HEAD → NO-OP (already deployed).
+T="$(setup)"
+if needs_deploy "$T" "A" "A" "A"; then
+    bad "HEAD==remote, deployed_head matches → should NO-OP"
+else
+    ok "HEAD==remote, deployed_head matches → NO-OP"
+fi
+
+# 14. HEAD != origin/main → always UPDATE (normal upstream change).
+T="$(setup)"
+if needs_deploy "$T" "A" "A" "B"; then
+    ok "HEAD!=remote → deploys"
+else
+    bad "HEAD!=remote → should deploy"
+fi
+
+# 15. HEAD == origin/main == B, deployed == B → NO-OP (fully up to date).
+T="$(setup)"
+if needs_deploy "$T" "B" "B" "B"; then
+    bad "HEAD==remote==deployed → should NO-OP"
+else
+    ok "HEAD==remote==deployed → NO-OP"
+fi
+
+echo ""
 echo "──"
 echo "results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
