@@ -67,6 +67,7 @@ class TestPerTierCapSkip(unittest.TestCase):
             patch("worker.MAX_NORMAL_JOBS_PER_DAY", 5),
             patch("worker.MAX_TOTAL_JOBS_PER_DAY", 100),
             patch("worker.MAX_CONCURRENT_JOBS", 1),
+            patch("worker.DAILY_HARD_TOKEN_BUDGET", 2000000),
             patch("worker._get_executable_repos", return_value=["test/repo"]),
             patch("worker.provider_gate_allows_claim", return_value=True),
             patch("worker.repo_config_for_job", return_value=mock_repo_cfg),
@@ -93,7 +94,8 @@ class TestPerTierCapSkip(unittest.TestCase):
 
         patches = self._mock_patcher()
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8], patches[9]:
+             patches[5], patches[6], patches[7], patches[8], patches[9], \
+             patches[10]:
             from worker import claim_job
             result = claim_job(self.conn, "test-worker")
 
@@ -115,7 +117,8 @@ class TestPerTierCapSkip(unittest.TestCase):
 
         patches = self._mock_patcher()
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8], patches[9]:
+             patches[5], patches[6], patches[7], patches[8], patches[9], \
+             patches[10]:
             from worker import claim_job
             result = claim_job(self.conn, "test-worker")
 
@@ -140,7 +143,8 @@ class TestPerTierCapSkip(unittest.TestCase):
 
         patches = self._mock_patcher()
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8], patches[9]:
+             patches[5], patches[6], patches[7], patches[8], patches[9], \
+             patches[10]:
             from worker import claim_job
             result = claim_job(self.conn, "test-worker")
 
@@ -163,9 +167,10 @@ class TestPerTierCapSkip(unittest.TestCase):
 
         patches = self._mock_patcher()
         # Override is_high_peak to return True
-        patches[8] = patch("worker.is_high_peak", return_value=True)
+        patches[9] = patch("worker.is_high_peak", return_value=True)
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8], patches[9]:
+             patches[5], patches[6], patches[7], patches[8], patches[9], \
+             patches[10]:
             from worker import claim_job
             result = claim_job(self.conn, "test-worker")
 
@@ -212,7 +217,8 @@ class TestPerTierCapSkip(unittest.TestCase):
 
         patches = self._mock_patcher()
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8], patches[9]:
+             patches[5], patches[6], patches[7], patches[8], patches[9], \
+             patches[10]:
             from worker import claim_job
             result = claim_job(self.conn, "test-worker")
 
