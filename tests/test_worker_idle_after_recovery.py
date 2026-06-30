@@ -18,6 +18,15 @@ from unittest.mock import MagicMock, patch
 from db import SCHEMA
 from provider import _rate_limit_recovery_time, _RATE_LIMIT_RECOVERY_DELAY
 
+_FAKE_REPO_CFG = {
+    "repo": "test/repo",
+    "enabled": True,
+    "bare_repo_path": "/tmp/test-bare",
+    "worktree_root": "/tmp/test-worktrees",
+    "mode": "full",
+    "test_cmds": [],
+}
+
 
 class TestWorkerIdleAfterRecovery(unittest.TestCase):
     """claim_job must recover rate_limit_paused jobs and claim after cooldown."""
@@ -64,6 +73,13 @@ class TestWorkerIdleAfterRecovery(unittest.TestCase):
     def _get_executable_repos(self):
         return ["test/repo"]
 
+    def _claim_job(self, worker_id="test-worker"):
+        """Call claim_job with standard mocks for repos config."""
+        from worker import claim_job
+        with patch("worker._get_executable_repos", return_value=self._get_executable_repos()):
+            with patch("worker.repo_config_for_job", return_value=_FAKE_REPO_CFG):
+                return claim_job(self.conn, worker_id)
+
     # ---- tests ----
 
     def test_rate_limit_paused_job_recovered_before_query(self):
@@ -72,14 +88,15 @@ class TestWorkerIdleAfterRecovery(unittest.TestCase):
         has expired, it should transition the job to pending so the worker
         does not stay idle.
         """
+        self._set_provider_paused()
         self._insert_paused_job()
 
-        from worker import claim_job
-        with patch("worker._get_executable_repos", return_value=self._get_executable_repos()):
-            # We don't expect a successful claim here because the provider gate
-            # will recover the provider and return False.  The important thing
-            # is that the job has been moved to pending.
-            result = claim_job(self.conn, "test-worker")
+        # We don't expect a successful claim here because the provider gate
+        # will recover the provider and return False.  The important thing
+        # is that the job has been moved to pending.
+        result = self._claim_job()
+        self.assertIsNone(result,
+                          "claim_job should return None when provider gate blocks after recovery")
 
         job = self.conn.execute(
             "SELECT state, stage FROM jobs WHERE id=1"
@@ -96,22 +113,20 @@ class TestWorkerIdleAfterRecovery(unittest.TestCase):
         self._set_provider_paused()
         self._insert_paused_job()
 
-        from worker import claim_job
-        with patch("worker._get_executable_repos", return_value=self._get_executable_repos()):
-            # First call: recovers job to pending, recovers provider, sets
-            # recovery delay, returns None.
-            result = claim_job(self.conn, "test-worker")
-            self.assertIsNone(result,
-                              "First claim_job after recovery should return None (cooldown active)")
+        # First call: recovers job to pending, recovers provider, sets
+        # recovery delay, returns None.
+        result = self._claim_job()
+        self.assertIsNone(result,
+                          "First claim_job after recovery should return None (cooldown active)")
 
-            # Simulate waiting for the recovery delay.
-            import provider as _prov
-            _prov._rate_limit_recovery_time = (
-                time.time() - _RATE_LIMIT_RECOVERY_DELAY - 1
-            )
+        # Simulate waiting for the recovery delay.
+        import provider as _prov
+        _prov._rate_limit_recovery_time = (
+            time.time() - _RATE_LIMIT_RECOVERY_DELAY - 1
+        )
 
-            # Second call: recovery delay expired, job should be claimed.
-            result = claim_job(self.conn, "test-worker")
+        # Second call: recovery delay expired, job should be claimed.
+        result = self._claim_job()
 
         self.assertIsNotNone(result,
                               "claim_job should return a job after recovery delay expires")
@@ -129,32 +144,30 @@ class TestWorkerIdleAfterRecovery(unittest.TestCase):
         self._set_provider_paused(paused_minutes_ago=5)
         self._insert_paused_job(paused_minutes_ago=5)
 
-        from worker import claim_job
-        with patch("worker._get_executable_repos", return_value=self._get_executable_repos()):
-            import provider as _prov
+        import provider as _prov
 
-            # Tick 1: job is recovered to pending, provider is recovered,
-            # recovery time is set → claim_job returns None.
-            result1 = claim_job(self.conn, "test-worker")
-            self.assertIsNone(result1)
-            self.assertGreater(_prov._rate_limit_recovery_time, 0.0)
+        # Tick 1: job is recovered to pending, provider is recovered,
+        # recovery time is set → claim_job returns None.
+        result1 = self._claim_job()
+        self.assertIsNone(result1)
+        self.assertGreater(_prov._rate_limit_recovery_time, 0.0)
 
-            # Verify job is now pending.
-            job = self.conn.execute("SELECT state FROM jobs WHERE id=1").fetchone()
-            self.assertEqual(job["state"], "pending")
+        # Verify job is now pending.
+        job = self.conn.execute("SELECT state FROM jobs WHERE id=1").fetchone()
+        self.assertEqual(job["state"], "pending")
 
-            # Verify provider is recovered.
-            acct = self.conn.execute(
-                "SELECT status FROM provider_account_state WHERE provider='zai-glm'"
-            ).fetchone()
-            self.assertEqual(acct["status"], "ok")
+        # Verify provider is recovered.
+        acct = self.conn.execute(
+            "SELECT status FROM provider_account_state WHERE provider='zai-glm'"
+        ).fetchone()
+        self.assertEqual(acct["status"], "ok")
 
-            # Tick 2: skip past recovery delay.
-            _prov._rate_limit_recovery_time = (
-                time.time() - _RATE_LIMIT_RECOVERY_DELAY - 1
-            )
+        # Tick 2: skip past recovery delay.
+        _prov._rate_limit_recovery_time = (
+            time.time() - _RATE_LIMIT_RECOVERY_DELAY - 1
+        )
 
-            result2 = claim_job(self.conn, "test-worker")
+        result2 = self._claim_job()
 
         self.assertIsNotNone(result2,
                               "Worker should claim the job after cooldown and recovery delay")
