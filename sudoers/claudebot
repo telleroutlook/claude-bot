@@ -1,0 +1,12 @@
+# /etc/sudoers.d/claudebot — passwordless systemctl for claude-bot services.
+#
+# Allows the claudebot user to query and restart claude-* systemd units
+# (scheduler, worker, patrol, watchdog, self-update, webhook, etc.) without
+# a password prompt.  This is required by db.preflight() → _check_capabilities()
+# and by watchdog.sh / self-update.sh.
+#
+# Installed by deploy.sh (step 6b).  Must be mode 0440 and owned root:root.
+claudebot ALL=(root) NOPASSWD: /usr/bin/systemctl is-active claude-*, \
+    /usr/bin/systemctl is-enabled claude-*, \
+    /usr/bin/systemctl restart claude-*, \
+    /usr/bin/systemctl status claude-*
