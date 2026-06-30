@@ -565,6 +565,12 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     else:
         model_alias = base_alias  # sonnet → glm-5-turbo
 
+    # Peak downgrade: use lighter model during high-peak window to avoid 429s
+    if is_high_peak() and model_tier == "hard":
+        fallback = os.environ.get("HIGH_PEAK_FALLBACK_MODEL", "glm-5-turbo")
+        log.info("High-peak: downgrading job %d from %s to %s", job_id, model_alias, fallback)
+        model_alias = fallback
+
     effort = effort_for_job(model_tier, review_tier)
     enable_ultracode = (
         model_tier == "hard"
@@ -1465,9 +1471,6 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                 skip_reason = "hard cap reached (%d)" % MAX_HARD_JOBS_PER_DAY
             elif row["model_tier"] == "normal" and daily_job_count(conn, "normal") >= MAX_NORMAL_JOBS_PER_DAY:
                 skip_reason = "normal cap reached (%d)" % MAX_NORMAL_JOBS_PER_DAY
-            elif is_high_peak() and row["model_tier"] == "hard":
-                skip_reason = "high-peak window active"
-
             if skip_reason is None:
                 break  # current candidate passes per-tier checks
 
