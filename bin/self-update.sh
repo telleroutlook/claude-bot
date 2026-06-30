@@ -445,10 +445,11 @@ main() {
     fi
 
     # 4b. fast-forward the source clone (pull --ff-only, post-fetch).
+    # No need to restore_snapshot on failure: no code has been deployed to
+    # $DEPLOY_DIR yet (rsync happens in step 4c), so the live tree is intact.
     if ! git -C "$SRC_REPO" merge --ff-only origin/main >>"$LOG_FILE" 2>&1; then
-        log "DEPLOY FAIL: merge --ff-only failed (source clone diverged from origin/main) — rolling back"
+        log "DEPLOY FAIL: merge --ff-only failed (source clone diverged from origin/main)"
         file_failure_issue "git pull --ff-only failed (source clone diverged from origin/main)" "$remote_head"
-        restore_snapshot || true
         return 1
     fi
     local pulled_head

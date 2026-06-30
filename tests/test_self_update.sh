@@ -240,6 +240,102 @@ else
     ok "HEAD==remote==deployed → NO-OP"
 fi
 
+# ── Tests for issue #66: RESTORE must NOT trigger on ff-only failure ─────────
+#
+# When git merge --ff-only fails (e.g. source clone has diverged from
+# origin/main), the live $DEPLOY_DIR has not been modified yet — the
+# snapshot was taken but rsync has not run. Calling restore_snapshot is
+# unnecessary and potentially harmful.
+
+echo ""
+echo "── issue #66: no RESTORE on ff-only failure ──"
+
+# Helper: create a repo where merge --ff-only will fail.
+# local HEAD = sha_b (commit B, which is A→B)
+# origin/main = sha_a (commit A)
+# Since B's parent is A, a simple fast-forward won't work because local is
+# AHEAD of origin — merge --ff-only would succeed here. We need true
+# divergence: local must have a commit NOT reachable from origin AND origin
+# must have advanced beyond the local's ancestor.
+#
+# Strategy: make origin/main = sha_b (commit B), then add a LOCAL-only commit
+# on top, and also advance origin/main to a THIRD commit. That way:
+#   local:  A → B → D   (D is local-only)
+#   origin: A → B → C   (C is origin-only)
+# merge --ff-only will fail because D is not an ancestor of C.
+setup_diverged_repo() {
+    local tmp="$1"
+    local shas sha_a sha_b
+    shas=$(setup_two_commits "$tmp")
+    read -r sha_a sha_b <<< "$shas"
+
+    # Both local and origin are at B. Add a local-only commit D.
+    echo "local_diverge" > "$tmp/src/local_diverge"
+    git -C "$tmp/src" add local_diverge
+    git -C "$tmp/src" commit -q -m "local diverge D"
+    local sha_d
+    sha_d=$(git -C "$tmp/src" rev-parse HEAD)
+
+    # Advance origin/main to a new commit C (not D).
+    git -C "$tmp/src" checkout -q -b temp "$sha_b" 2>/dev/null
+    echo "origin_adv" > "$tmp/src/origin_adv"
+    git -C "$tmp/src" add origin_adv
+    git -C "$tmp/src" commit -q -m "origin advance C"
+    git -C "$tmp/src/.origin" fetch . temp:refs/heads/main 2>/dev/null
+    git -C "$tmp/src" checkout -q main 2>/dev/null
+
+    # Verify divergence: merge --ff-only should fail.
+    if git -C "$tmp/src" merge --ff-only origin/main 2>/dev/null; then
+        echo "ERROR: setup_diverged_repo did not create divergence" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 16. ff-only failure must NOT log RESTORE.
+T="$(setup)"
+mkdir -p "$T/deploy"
+echo "original" > "$T/deploy/marker.txt"
+
+setup_diverged_repo "$T" || {
+    bad "could not set up diverged repo for test 16"
+}
+
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=0
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        export SELF_UPDATE_SNAPSHOT_KEEP=0
+        export SELF_UPDATE_ALERT_REPO="telleroutlook/claude-bot"
+        unset GH_TOKEN
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+
+if echo "$log_output" | grep -q "RESTORE"; then
+    bad "ff-only failure must NOT trigger RESTORE"
+else
+    ok "ff-only failure does NOT trigger RESTORE"
+fi
+
+# 17. After ff-only failure, the deploy directory marker must still be intact.
+if [ -f "$T/deploy/marker.txt" ] && [ "$(cat "$T/deploy/marker.txt")" = "original" ]; then
+    ok "deploy dir untouched after ff-only failure"
+else
+    bad "deploy dir was modified despite ff-only failure"
+fi
+
 echo ""
 echo "──"
 echo "results: $PASS passed, $FAIL failed"
