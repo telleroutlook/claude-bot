@@ -336,6 +336,325 @@ else
     bad "deploy dir was modified despite ff-only failure"
 fi
 
+# ── Tests for issue #67: staleness fallback when all gates block ────────────
+#
+# When the deploy gate blocks every cycle for longer than STALL_FORCE_SEC,
+# the script must bypass "soft" gates (provider status, low-priority pending
+# jobs, anti-flap) while still respecting the "hard" safety gates (running
+# jobs, active self-edit locks).
+
+echo ""
+echo "── issue #67: staleness fallback when all gates block ──"
+
+# Helper: run check_gate_force against a temp dir. Returns 0 (deploy) or 1 (skip).
+force_gate_status() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export DB_PATH="$tmp/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$tmp/watchdog/self-update.last"
+        export SELF_UPDATE_LOCK_FILE="$tmp/watchdog/self-update.lock"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        if check_gate_force; then exit 0; else exit 1; fi
+    )
+}
+
+assert_force_deploy()  { if force_gate_status "$1"; then ok "$2"; else bad "$2 (expected FORCE DEPLOY, got SKIP)"; fi; }
+assert_force_skip()    { if force_gate_status "$1"; then bad "$2 (expected FORCE SKIP, got DEPLOY)"; else ok "$2"; fi; }
+
+# Helper: run stall tracking helpers in a subshell with paths redirected.
+run_record_skip() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export DB_PATH="$tmp/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$tmp/watchdog/self-update.last"
+        export SELF_UPDATE_LOCK_FILE="$tmp/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$tmp/watchdog/self-update.stall"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        record_gate_skip
+    )
+}
+
+run_clear_skip() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export DB_PATH="$tmp/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$tmp/watchdog/self-update.last"
+        export SELF_UPDATE_LOCK_FILE="$tmp/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$tmp/watchdog/self-update.stall"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        clear_gate_skip
+    )
+}
+
+run_stall_duration() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export DB_PATH="$tmp/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$tmp/watchdog/self-update.last"
+        export SELF_UPDATE_LOCK_FILE="$tmp/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$tmp/watchdog/self-update.stall"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        stall_duration
+    )
+}
+
+# 18. record_gate_skip creates the stall file; stall_duration returns >0.
+T="$(setup)"
+if [ -f "$T/watchdog/self-update.stall" ]; then
+    bad "stall file should not exist before record_gate_skip"
+else
+    ok "stall file absent before record_gate_skip"
+fi
+run_record_skip "$T"
+if [ -f "$T/watchdog/self-update.stall" ]; then
+    ok "stall file created by record_gate_skip"
+else
+    bad "stall file should exist after record_gate_skip"
+fi
+dur=$(run_stall_duration "$T")
+if [ "$dur" -ge 0 ] && [ "$dur" -lt 5 ]; then
+    ok "stall_duration ~0 seconds after just recording ($dur s)"
+else
+    bad "stall_duration should be ~0 after just recording, got $dur"
+fi
+
+# 19. Calling record_gate_skip again does NOT overwrite the stall timestamp.
+T="$(setup)"
+run_record_skip "$T"
+first_ts=$(cat "$T/watchdog/self-update.stall")
+sleep 1
+run_record_skip "$T"
+second_ts=$(cat "$T/watchdog/self-update.stall")
+if [ "$first_ts" = "$second_ts" ]; then
+    ok "record_gate_skip does not overwrite existing stall timestamp"
+else
+    bad "record_gate_skip overwrote stall timestamp ($first_ts → $second_ts)"
+fi
+
+# 20. clear_gate_skip removes the stall file.
+T="$(setup)"
+run_record_skip "$T"
+run_clear_skip "$T"
+if [ ! -f "$T/watchdog/self-update.stall" ]; then
+    ok "clear_gate_skip removes the stall file"
+else
+    bad "clear_gate_skip should remove stall file"
+fi
+
+# 21. stall_duration returns 0 when no stall file exists.
+T="$(setup)"
+dur=$(run_stall_duration "$T")
+if [ "$dur" -eq 0 ]; then
+    ok "stall_duration returns 0 when no stall file"
+else
+    bad "stall_duration should return 0 without stall file, got $dur"
+fi
+
+# 22. Force gate: idle → deploy.
+T="$(setup)"; assert_force_deploy "$T" "force gate: idle deploys"
+
+# 23. Force gate: running job STILL blocks (hard gate).
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
+assert_force_skip "$T" "force gate: running job still blocks"
+
+# 24. Force gate: active self-edit lock STILL blocks (hard gate).
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO self_edit_locks(status) VALUES('active');"
+assert_force_skip "$T" "force gate: self-edit lock still blocks"
+
+# 25. Force gate: rate-limited provider does NOT block (soft gate bypassed).
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "UPDATE provider_account_state SET status='rate_limited' WHERE provider='zai-glm';"
+assert_force_deploy "$T" "force gate: rate-limited provider bypassed"
+
+# 26. Force gate: low-priority pending job does NOT block (soft gate bypassed).
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('pending',10);"
+assert_force_deploy "$T" "force gate: low-priority pending job bypassed"
+
+# 27. Force gate: missing DB fails closed (never deploy blind).
+T="$(mktemp -d)"; mkdir -p "$T/watchdog"
+assert_force_skip "$T" "force gate: missing DB fails closed"
+
+# 28. Force gate: anti-flap does NOT block (soft gate bypassed).
+T="$(setup)"
+echo "$(( $(date +%s) - 60 ))" > "$T/watchdog/self-update.last"
+assert_force_deploy "$T" "force gate: anti-flap bypassed"
+
+# 29. Integration: soft gate blocks, stall not yet expired → no force deploy.
+#     Simulate with needs_deploy: provider rate_limited + stall just started.
+#     Must have HEAD != origin/main so the script reaches the gate check.
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "UPDATE provider_account_state SET status='rate_limited' WHERE provider='zai-glm';"
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=1
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        export SELF_UPDATE_STALL_FORCE_SEC=3600
+        # Create a fake git repo where HEAD != origin/main
+        mkdir -p "$T/src"
+        git -C "$T/src" init -q
+        git -C "$T/src" commit --allow-empty -q -m "init"
+        local_sha=$(git -C "$T/src" rev-parse HEAD)
+        echo "file_b" > "$T/src/file_b"
+        git -C "$T/src" add file_b
+        git -C "$T/src" commit -q -m "commit B"
+        git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src" remote remove origin 2>/dev/null || true
+        git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+        # Set origin/main back to first commit so HEAD != origin/main
+        git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "STALL.*will retry next cycle"; then
+    ok "soft gate block with fresh stall → no force deploy, logs retry"
+else
+    bad "soft gate block with fresh stall should log retry, got: $(echo "$log_output" | grep STALL || echo '(no STALL log)')"
+fi
+
+# 30. Integration: soft gate blocks, stall expired → force deploy proceeds.
+#     Set stall file to (now - 3700) so it exceeds STALL_FORCE_SEC=3600.
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "UPDATE provider_account_state SET status='rate_limited' WHERE provider='zai-glm';"
+echo "$(( $(date +%s) - 3700 ))" > "$T/watchdog/self-update.stall"
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=1
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        export SELF_UPDATE_STALL_FORCE_SEC=3600
+        # Create a fake git repo where HEAD != origin/main
+        mkdir -p "$T/src"
+        git -C "$T/src" init -q
+        git -C "$T/src" commit --allow-empty -q -m "init"
+        local_sha=$(git -C "$T/src" rev-parse HEAD)
+        echo "file_b" > "$T/src/file_b"
+        git -C "$T/src" add file_b
+        git -C "$T/src" commit -q -m "commit B"
+        git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src" remote remove origin 2>/dev/null || true
+        git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+        # Set origin/main back to first commit so HEAD != origin/main
+        git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "STALL FORCE"; then
+    ok "soft gate block with expired stall → force deploy triggered"
+else
+    bad "soft gate block with expired stall should trigger force deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|DRY_RUN' || echo '(no matching log)')"
+fi
+
+# 31. Integration: hard gate blocks, stall expired → force deploy still blocked.
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
+echo "$(( $(date +%s) - 3700 ))" > "$T/watchdog/self-update.stall"
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=1
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        export SELF_UPDATE_STALL_FORCE_SEC=3600
+        # Create a fake git repo where HEAD != origin/main
+        mkdir -p "$T/src"
+        git -C "$T/src" init -q
+        git -C "$T/src" commit --allow-empty -q -m "init"
+        local_sha=$(git -C "$T/src" rev-parse HEAD)
+        echo "file_b" > "$T/src/file_b"
+        git -C "$T/src" add file_b
+        git -C "$T/src" commit -q -m "commit B"
+        git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src" remote remove origin 2>/dev/null || true
+        git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "force deploy blocked by hard gates"; then
+    ok "hard gate block with expired stall → force deploy still blocked"
+else
+    bad "hard gate block with expired stall should block force deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|GATE' || echo '(no matching log)')"
+fi
+
+# 32. Gate passes normally → stall file cleared.
+T="$(setup)"
+run_record_skip "$T"
+if [ -f "$T/watchdog/self-update.stall" ]; then
+    ok "stall file exists before gate passes"
+else
+    bad "stall file should exist after record_gate_skip"
+fi
+# Run check_gate on idle DB (should pass) and then clear_gate_skip.
+(
+    set -euo pipefail
+    export DB_PATH="$T/db.sqlite3"
+    export SELF_UPDATE_LOG_DIR="$T/watchdog"
+    export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+    export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+    export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+    export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+    # shellcheck source=/dev/null
+    source "$SCRIPT"
+    if check_gate; then clear_gate_skip; fi
+) 2>/dev/null || true
+if [ ! -f "$T/watchdog/self-update.stall" ]; then
+    ok "stall file cleared after gate passes"
+else
+    bad "stall file should be cleared after gate passes"
+fi
+
 echo ""
 echo "──"
 echo "results: $PASS passed, $FAIL failed"
