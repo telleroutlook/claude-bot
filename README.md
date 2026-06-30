@@ -8,6 +8,7 @@ Autonomous GitHub development bot powered by Claude Code + Z.AI GLM.
 - Uses Claude Code to implement issues automatically
 - Runs local tests, creates PRs, performs AI code review, and merges
 - Patrols repos every 2 hours when idle: code review, dependency research, iteration suggestions
+- Self-introspection: clusters recurring errors from its own logs/journals and files `self-fix` issues on claude-bot (issue #13)
 - Graceful shutdown, per-job logs, watchdog auto-recovery
 
 ## Structure
@@ -15,7 +16,7 @@ Autonomous GitHub development bot powered by Claude Code + Z.AI GLM.
 ```
 scheduler.py        Poll GitHub, enqueue jobs, AI priority + dependency analysis
 worker.py           Claim jobs, run Claude Code, test, PR, review, merge
-patrol.py           Idle-time code review / research / iteration patrol
+patrol.py           Idle-time code review / research / iteration patrol + self-introspection
 bin/
   bash-guard.sh     PreToolUse hook — blocks git push, publish, ssh, secrets
   watchdog.sh       Service monitor + daily token report
