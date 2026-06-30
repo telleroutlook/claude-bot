@@ -148,16 +148,16 @@ class TestPerTierCapSkip(unittest.TestCase):
         self.assertEqual(result["issue_number"], 3)
         self.assertEqual(result["model_tier"], "docs")
 
-    def test_high_peak_skips_hard_to_docs(self):
+    def test_high_peak_downgrades_hard_not_skips(self):
         """
-        During high-peak window, claim_job should skip hard jobs
-        and return the docs job instead.
+        During high-peak window, claim_job should NOT skip hard jobs —
+        they are claimed normally and downgraded at execution time.
         """
         # No completed jobs — caps are clear
-        # Insert pending hard job (should be skipped due to high-peak)
+        # Insert pending hard job (should be claimed, not skipped)
         self._insert_job("test/repo", 2, "Hard job peak", "hard",
                          priority=50)
-        # Insert pending docs job (should be returned)
+        # Insert pending docs job (lower priority — should NOT be returned)
         self._insert_job("test/repo", 3, "Docs job waiting", "docs",
                          priority=75)
 
@@ -169,9 +169,9 @@ class TestPerTierCapSkip(unittest.TestCase):
             from worker import claim_job
             result = claim_job(self.conn, "test-worker")
 
-        self.assertIsNotNone(result, "claim_job should return the docs job during high-peak")
-        self.assertEqual(result["issue_number"], 3)
-        self.assertEqual(result["model_tier"], "docs")
+        self.assertIsNotNone(result, "claim_job should return the hard job during high-peak (downgrade, not skip)")
+        self.assertEqual(result["issue_number"], 2)
+        self.assertEqual(result["model_tier"], "hard")
 
     def test_skip_logging(self):
         """
