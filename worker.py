@@ -1061,7 +1061,13 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             wip_checkpoint(worktree_path, issue_number)
             handle_provider_error(conn, job_id, "zai-glm", model_tier, _ci_fix_out)
             return
-        ok = commit_and_push(worktree_path, f"{title} (ci-fix-{remote_ci_retries})", issue_number, branch, base_branch)
+        try:
+            ok = commit_and_push(worktree_path, f"{title} (ci-fix-{remote_ci_retries})", issue_number, branch, base_branch)
+        except RuntimeError as e:
+            if "No changes staged" in str(e):
+                log.info("CI fix attempt %d: no changes staged — exiting retry loop cleanly", remote_ci_retries)
+                break
+            raise
         if not ok:
             log.warning("CI fix attempt %d produced no changes — skipping push and breaking retry loop", remote_ci_retries)
             break
