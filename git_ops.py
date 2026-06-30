@@ -461,10 +461,9 @@ def merge_pr(repo: str, pr_number: str, head_sha: str):
     current_sha = get_pr_head_sha(repo, pr_number).lower()
     sha_norm = head_sha.lower()
     if sha_norm != current_sha:
-        log.warning("HEAD SHA mismatch: reviewed %s but current is %s — using current SHA",
-                    sha_norm[:12], current_sha[:12])
-        # Use the current SHA — the reviewed content hasn't changed, just the ref updated
-        head_sha = current_sha
+        raise RuntimeError(
+            f"SHA mismatch: reviewed {sha_norm[:12]} but current is {current_sha[:12]}"
+        )
     gh([
         "pr", "merge", pr_number,
         "--repo", repo,

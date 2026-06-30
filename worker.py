@@ -306,6 +306,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                            automerge, review_retries, max_review, bare_repo_path):
     total_tok_in = 0
     total_tok_out = 0
+    review_passed = False  # Track whether we ever received an approved review
     while review_retries <= max_review:
         review, was_rate_limited = run_ai_review(
             worktree_path=worktree_path,
@@ -342,7 +343,16 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                          (review_retries, job_id))
             conn.commit()
             if review_retries > max_review:
-                mark_max_retry(conn, job_id, "review", "Review returned no parseable JSON")
+                log.error("Both reviewer calls failed — treating as review failure, will retry (job %d)", job_id)
+                record_error_event(conn, job_id,
+                                   "All reviewer calls returned invalid JSON — both primary and fallback failed to parse",
+                                   stage="review_parse_failure",
+                                   category="review_parse_failure")
+                conn.execute("""
+                    UPDATE jobs SET state='review_failed', stage='review_failed',
+                        last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?
+                """, ("All reviewer calls returned invalid JSON — both primary and fallback failed to parse", job_id))
+                conn.commit()
                 return
             time.sleep(30)
             continue
@@ -359,6 +369,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             log.warning("Could not post ai-review status: %s", e)
 
         if approved:
+            review_passed = True
             break
 
         review_retries += 1
@@ -398,6 +409,16 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                          (head_sha, job_id))
             conn.commit()
 
+    # Guard: never merge without a successful review approval (issue #34)
+    if not review_passed:
+        log.error("No approved review — refusing to merge job %d (security gate)", job_id)
+        conn.execute("""
+            UPDATE jobs SET state='review_failed', stage='review_failed',
+                last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?
+        """, ("No approved review obtained — refusing to merge", job_id))
+        conn.commit()
+        return
+
     # Merge
     if not automerge:
         conn.execute("""
@@ -416,7 +437,8 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
         merge_pr(repo, pr_number, head_sha)
     except RuntimeError as e:
         if "SHA mismatch" in str(e) or "match-head-commit" in str(e).lower():
-            # Fetch fresh head SHA and retry once
+            # Only retry with fresh SHA when review was approved (genuinely benign force-push race).
+            # Do NOT use SHA override for unapproved reviews — security gate (issue #34).
             log.warning("Merge SHA mismatch — fetching fresh head SHA and retrying")
             try:
                 fresh_sha = get_pr_head_sha(repo, pr_number)

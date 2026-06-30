@@ -604,8 +604,28 @@ def write_status(conn: sqlite3.Connection):
             }
             for r in repo_stats
         }
+        # Review parse failure counter (issue #34)
+        review_parse_failures = conn.execute("""
+            SELECT COUNT(*) FROM watchdog_error_events
+            WHERE category='review_parse_failure'
+              AND DATE(created_at)=DATE('now')
+        """).fetchone()[0]
+        status["review_parse_failures"] = review_parse_failures
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
             json.dump(status, f, indent=2)
+        # Fire Feishu alert if review parse failures exceed threshold (issue #34)
+        REVIEW_PARSE_ALERT_THRESHOLD = int(os.environ.get("REVIEW_PARSE_ALERT_THRESHOLD", "3"))
+        if review_parse_failures > REVIEW_PARSE_ALERT_THRESHOLD:
+            try:
+                from notify import notify
+                notify(
+                    f"⚠️ Review parse failures today: **{review_parse_failures}**\n"
+                    f"超过告警阈值 {REVIEW_PARSE_ALERT_THRESHOLD}，请检查 reviewer API 是否异常。",
+                    feishu_title="⚠️ Review Parse Failure Alert",
+                    feishu_color="red",
+                )
+            except Exception:
+                pass
     except Exception as e:
         log.debug("Could not write status file: %s", e)
 
