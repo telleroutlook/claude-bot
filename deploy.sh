@@ -64,6 +64,12 @@ $SCP "$BOT_SRC/systemd/claude-self-update.service" "$VPS:/etc/systemd/system/cla
 $SCP "$BOT_SRC/systemd/claude-self-update.timer"   "$VPS:/etc/systemd/system/claude-self-update.timer"
 
 # 7b. Install sudoers drop-in (passwordless systemctl for claudebot)
+# Backup existing file before overwriting so manual changes can be recovered.
+$SSH "$VPS" bash <<'REMOTE'
+if [ -f /etc/sudoers.d/claudebot ]; then
+    cp -a /etc/sudoers.d/claudebot "/etc/sudoers.d/claudebot.bak.$(date +%Y%m%dT%H%M%S)"
+fi
+REMOTE
 $SCP "$BOT_SRC/sudoers/claudebot" "$VPS:/etc/sudoers.d/claudebot"
 $SSH "$VPS" bash <<'REMOTE'
 chown root:root /etc/sudoers.d/claudebot
