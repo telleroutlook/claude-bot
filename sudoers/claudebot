@@ -1,12 +1,49 @@
 # /etc/sudoers.d/claudebot — passwordless systemctl for claude-bot services.
 #
-# Allows the claudebot user to query and restart claude-* systemd units
-# (scheduler, worker, patrol, watchdog, self-update, webhook, etc.) without
-# a password prompt.  This is required by db.preflight() → _check_capabilities()
+# Allows the claudebot user to query and restart known claude-bot systemd units
+# without a password prompt.  This is required by db.preflight() → _check_capabilities()
 # and by watchdog.sh / self-update.sh.
 #
+# IMPORTANT: do NOT use wildcards here — only explicitly listed units are allowed.
 # Installed by deploy.sh (step 6b).  Must be mode 0440 and owned root:root.
-claudebot ALL=(root) NOPASSWD: /usr/bin/systemctl is-active claude-*, \
-    /usr/bin/systemctl is-enabled claude-*, \
-    /usr/bin/systemctl restart claude-*, \
-    /usr/bin/systemctl status claude-*
+claudebot ALL=(root) NOPASSWD: \
+    /usr/bin/systemctl is-active claude-scheduler.service, \
+    /usr/bin/systemctl is-active claude-patrol.service, \
+    /usr/bin/systemctl is-active claude-watchdog.service, \
+    /usr/bin/systemctl is-active claude-status.service, \
+    /usr/bin/systemctl is-active claude-self-update.service, \
+    /usr/bin/systemctl is-active claude-webhook.service, \
+    /usr/bin/systemctl is-active claude-feishu-bot.service, \
+    /usr/bin/systemctl is-active claude-worker@1.service, \
+    /usr/bin/systemctl is-active claude-worker@2.service, \
+    /usr/bin/systemctl is-active claude-worker@3.service, \
+    /usr/bin/systemctl is-enabled claude-scheduler.service, \
+    /usr/bin/systemctl is-enabled claude-patrol.service, \
+    /usr/bin/systemctl is-enabled claude-watchdog.service, \
+    /usr/bin/systemctl is-enabled claude-status.service, \
+    /usr/bin/systemctl is-enabled claude-self-update.service, \
+    /usr/bin/systemctl is-enabled claude-webhook.service, \
+    /usr/bin/systemctl is-enabled claude-feishu-bot.service, \
+    /usr/bin/systemctl is-enabled claude-worker@1.service, \
+    /usr/bin/systemctl is-enabled claude-worker@2.service, \
+    /usr/bin/systemctl is-enabled claude-worker@3.service, \
+    /usr/bin/systemctl restart claude-scheduler.service, \
+    /usr/bin/systemctl restart claude-patrol.service, \
+    /usr/bin/systemctl restart claude-watchdog.service, \
+    /usr/bin/systemctl restart claude-status.service, \
+    /usr/bin/systemctl restart claude-self-update.service, \
+    /usr/bin/systemctl restart claude-webhook.service, \
+    /usr/bin/systemctl restart claude-feishu-bot.service, \
+    /usr/bin/systemctl restart claude-worker@1.service, \
+    /usr/bin/systemctl restart claude-worker@2.service, \
+    /usr/bin/systemctl restart claude-worker@3.service, \
+    /usr/bin/systemctl status claude-scheduler.service, \
+    /usr/bin/systemctl status claude-patrol.service, \
+    /usr/bin/systemctl status claude-watchdog.service, \
+    /usr/bin/systemctl status claude-status.service, \
+    /usr/bin/systemctl status claude-self-update.service, \
+    /usr/bin/systemctl status claude-webhook.service, \
+    /usr/bin/systemctl status claude-feishu-bot.service, \
+    /usr/bin/systemctl status claude-worker@1.service, \
+    /usr/bin/systemctl status claude-worker@2.service, \
+    /usr/bin/systemctl status claude-worker@3.service
