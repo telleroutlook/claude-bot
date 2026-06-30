@@ -501,11 +501,49 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
 
     # Verify main is still healthy
     repo_cfg2 = repo_config_for_job(repo)
-    verify_main_after_merge(
+    main_ok, main_failure_output = verify_main_after_merge(
         repo, base_branch,
         repo_cfg2.get("test_cmds", []),
         bare_repo_path, pr_number
     )
+
+    # --- Auto-revert: re-queue the job with failure context ---
+    if not main_ok:
+        log.warning("Job %d: PR #%s auto-reverted — re-queuing with failure context", job_id, pr_number)
+        revert_reason = (
+            f"Auto-reverted: post-merge tests failed on {repo} (PR #{pr_number}). "
+            f"Will retry after the revert PR merges.\n\n{main_failure_output[:1500]}"
+        )
+        conn.execute("""
+            UPDATE jobs SET state='pending', stage='requeued_after_revert',
+                retry_count=retry_count+1, ci_retry_count=0, review_retry_count=0,
+                worktree_path=NULL, branch=NULL, pr_number=NULL, pr_head_sha=NULL,
+                reviewed_head_sha=NULL, last_error=?,
+                lease_owner=NULL, lease_expires_at=NULL,
+                finished_at=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+        """, (revert_reason, job_id))
+        conn.commit()
+        record_error_event(conn, job_id, revert_reason, stage="requeued_after_revert")
+        # Post revert comment on the original issue
+        try:
+            gh(["issue", "comment", str(issue_number), "--repo", repo,
+                "--body",
+                f"⚠️ The merged PR (#{pr_number}) broke main and was automatically reverted.\n\n"
+                f"This job has been re-queued for another attempt. A revert PR will be filed separately.\n\n"
+                f"**Failure output:**\n```\n{main_failure_output[:1000]}\n```"],
+               check=False)
+        except Exception:
+            pass
+        # Clean up worktree
+        try:
+            remove_worktree(worktree_path, bare_repo_path)
+            conn.execute("UPDATE jobs SET worktree_path=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
+            conn.commit()
+        except Exception:
+            log.warning("Could not remove worktree %s", worktree_path)
+        return
+
     # Post completion comment to original issue
     try:
         pr_url_short = f"https://github.com/{repo}/pull/{pr_number}"
