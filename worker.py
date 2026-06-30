@@ -306,7 +306,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
     total_tok_in = 0
     total_tok_out = 0
     while review_retries <= max_review:
-        review = run_ai_review(
+        review, was_rate_limited = run_ai_review(
             worktree_path=worktree_path,
             base_branch=base_branch,
             title=title,
@@ -328,18 +328,14 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
 
         if review is None:
             # Check if reviewer was rate-limited (issue #44) — handle provider error
-            try:
-                from claude_ops import _last_reviewer_rate_limited
-                if _last_reviewer_rate_limited:
-                    log.warning("Reviewer API rate-limited — pausing job %d", job_id)
-                    handle_provider_error(
-                        conn, job_id, "zai-glm",
-                        job.get("model_tier", "normal"),
-                        f"rate limit in reviewer API: {_last_reviewer_rate_limited}",
-                    )
-                    return
-            except ImportError:
-                pass
+            if was_rate_limited:
+                log.warning("Reviewer API rate-limited — pausing job %d", job_id)
+                handle_provider_error(
+                    conn, job_id, "zai-glm",
+                    job.get("model_tier", "normal"),
+                    "rate limit in reviewer API",
+                )
+                return
             review_retries += 1
             conn.execute("UPDATE jobs SET review_retry_count=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                          (review_retries, job_id))
