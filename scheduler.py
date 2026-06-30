@@ -42,6 +42,16 @@ DISCUSSION_REEVAL_INTERVAL = int(os.environ.get("DISCUSSION_REEVAL_INTERVAL", "2
 MEMBER_CACHE_FILE = os.environ.get("MEMBER_CACHE_FILE", "/srv/claude-bot/member-cache.json")
 MEMBER_CACHE_TTL = 3600  # 1 hour
 
+# Labels that indicate the issue was filed by our own patrol/bot processes
+# and should bypass external review.
+_PATROL_LABELS = frozenset({"patrol", "self-fix"})
+
+# Bot accounts that are always treated as org members (defense-in-depth).
+_TRUSTED_BOT_LOGINS = frozenset({"telleroutlook"})
+
+# Far-future timestamp used for permanent member-cache entries.
+_PERMANENT_CACHE_TS = 9999999999.0  # 2286-11-20
+
 
 def _load_member_cache() -> dict:
     try:
@@ -65,6 +75,13 @@ def _save_member_cache(cache: dict):
 
 
 _member_cache: dict = _load_member_cache()
+
+# Permanently cache bot accounts as org members so they are never treated as
+# external.  Uses a far-future timestamp that survives _save_member_cache's
+# TTL filter (now - far_future is negative < TTL).
+for _org in ("WasmAgent",):
+    for _login in _TRUSTED_BOT_LOGINS:
+        _member_cache[f"{_org}/{_login}"] = (True, _PERMANENT_CACHE_TS)
 
 # Tracks repos that need dep reanalysis (populated on new jobs or recent merges)
 _repos_needing_dep_reanalysis: set[str] = set()
@@ -179,6 +196,12 @@ def org_from_repo(repo: str) -> str:
 
 def is_org_member(org: str, login: str) -> bool:
     """Check if login is a member of the org. Fails open (returns True) on API errors."""
+    # Trusted bot accounts are always treated as org members (defense-in-depth).
+    if login in _TRUSTED_BOT_LOGINS:
+        _member_cache[f"{org}/{login}"] = (True, time.time())
+        log.debug("Membership %s/%s: True (trusted bot)", org, login)
+        return True
+
     cache_key = f"{org}/{login}"
     cached = _member_cache.get(cache_key)
     if cached:
@@ -1190,8 +1213,13 @@ def upsert_job(conn: sqlite3.Connection, repo: str, issue: dict,
         conn.commit()
         return None
 
-    # discuss_only repos: always go to discussion regardless of membership
-    if repo_mode == "discuss_only":
+    # Issues filed by our own patrol/bot processes are always trusted
+    if labels & _PATROL_LABELS:
+        initial_state = "pending"
+        initial_stage = "queued"
+        effective_is_member = True
+        log.info("Enqueued [patrol-originated] %s#%d: %r", repo, number, title[:60])
+    elif repo_mode == "discuss_only":
         initial_state = "discussion"
         initial_stage = "awaiting_discussion"
         effective_is_member = False  # force discussion path
