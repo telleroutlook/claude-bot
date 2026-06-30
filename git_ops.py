@@ -494,6 +494,8 @@ def verify_main_after_merge(repo: str, base_branch: str, test_cmds: list[str],
         Path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
         git(["worktree", "add", tmp_path, base_branch], git_dir=bare_repo_path)
 
+        _preinstall_deps(tmp_path)
+
         if not test_cmds:
             return True, ""
 
