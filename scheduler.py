@@ -314,8 +314,24 @@ SCORE_AND_DEPS_PROMPT = """\
 You are a task scheduler for an autonomous software development bot.
 Given a list of GitHub issues (possibly from multiple repos), do two things:
 
+*** UNBLOCKING-FIRST PRIORITY PRINCIPLE ***
+Issues that UNBLOCK other issues take precedence over all else (except
+production incidents/crashes/security).  If resolving issue A allows
+issues B, C, and D to proceed, then A MUST receive a significantly
+lower (higher-priority) score — even if A would otherwise fall into a
+lower-urgency tier.  Always identify blocking dependencies (step 2)
+FIRST, then apply this principle when scoring:
+  - An issue that blocks ≥1 other issue: score at most 15 (unless it
+    is itself a production incident, in which case 1–5).
+  - An issue that blocks ≥3 other issues: score at most 5.
+  - If two issues have the same tier, the one that unblocks more work
+    gets the lower score.
+  - Quick-completing tasks that unblock others are preferred over
+    longer tasks of the same tier.
+****************************************
+
 1. Score each issue with a priority from 1 to 100 (lower = execute first).
-   Scoring:
+   Scoring (apply the unblocking-first principle above as an override):
     1–15:  Production incident / crash / security / blocks other work
    16–30:  Important bug affecting core functionality
    31–50:  Normal feature or bug, clear acceptance criteria
@@ -323,7 +339,6 @@ Given a list of GitHub issues (possibly from multiple repos), do two things:
    71–85:  Documentation, README, minor cleanup
    86–100: Nice-to-have, cosmetic
    Cross-repo: treat issues equally regardless of repo.
-   Prefer issues that unblock others or complete quickly.
 
 2. Identify dependencies: if issue B cannot start until issue A is merged
    (because B builds on A's code, schema, or output), list A's id in B's depends_on.
@@ -393,6 +408,9 @@ def heuristic_priority(title: str, model_tier: str) -> tuple[int, str]:
     t = title.lower()
     if any(w in t for w in ("crash", "critical", "urgent", "security", "data loss")):
         return 15, "heuristic: critical keyword"
+    if any(w in t for w in ("unblock", "blocks", "blocking", "dependency", "prerequisite",
+                             "gate ", "enabler", "unblocks")):
+        return 10, "heuristic: unblocking-first (blocks other work)"
     if any(w in t for w in ("bug", "fix", "error", "fail", "regression")):
         return 35, "heuristic: bug/fix keyword"
     if model_tier == "docs":
