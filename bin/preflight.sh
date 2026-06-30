@@ -20,6 +20,15 @@
 #     — only validates that repos.yml parses.
 set -uo pipefail
 
+# Source the bot env file (if present) so that GH_TOKEN and other vars are
+# available to capability checks (gh auth status, etc.).  This mirrors what
+# the systemd services do via EnvironmentFile=.
+_ENV_FILE="${PREFLIGHT_ENV_FILE:-/etc/claude-bot/claude-bot.env}"
+if [ -f "$_ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  set -a && . "$_ENV_FILE" && set +a
+fi
+
 # Resolve the source root (parent of bin/). In production this is
 # /srv/claude-bot; in a CI checkout it is the repo root — either way repos.yml
 # and migrations/ live next to db.py.

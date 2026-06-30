@@ -63,6 +63,13 @@ $SCP "$BOT_SRC/systemd/claude-worker@.service"     "$VPS:/etc/systemd/system/cla
 $SCP "$BOT_SRC/systemd/claude-self-update.service" "$VPS:/etc/systemd/system/claude-self-update.service"
 $SCP "$BOT_SRC/systemd/claude-self-update.timer"   "$VPS:/etc/systemd/system/claude-self-update.timer"
 
+# 7b. Install sudoers drop-in (passwordless systemctl for claudebot)
+$SCP "$BOT_SRC/sudoers/claudebot" "$VPS:/etc/sudoers.d/claudebot"
+$SSH "$VPS" bash <<'REMOTE'
+chmod 0440 /etc/sudoers.d/claudebot
+visudo -c
+REMOTE
+
 # 8. Install Python deps
 $SSH "$VPS" bash <<'REMOTE'
 set -e
