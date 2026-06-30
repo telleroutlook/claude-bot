@@ -125,9 +125,10 @@ def provider_gate_allows_claim(conn: sqlite3.Connection, provider: str, model_ti
                 WHERE provider=?
             """, (provider,))
             conn.commit()
-            log.info("Provider account %s recovered from pause", provider)
+            log.info("Provider account %s recovered from pause — deferring next claim to apply backoff", provider)
             global _rate_limit_recovery_time
             _rate_limit_recovery_time = time.time()
+            return False  # Don't allow claim on the same tick — let claim_job apply the recovery delay
         else:
             return False
 
