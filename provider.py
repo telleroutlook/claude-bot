@@ -27,6 +27,8 @@ except ImportError:
 # Constants
 # ---------------------------------------------------------------------------
 
+PROVIDER_NAME = os.environ.get("PROVIDER", "zai-glm")
+
 RATE_LIMIT_CODES = {"1302", "1305", "1308", "1310", "1316", "1317", "1318", "1319", "1320", "1321"}
 BLOCKING_CODES = {"1309", "1313", "1314", "1315"}
 MODEL_UNAVAILABLE_CODES = {"1311"}
@@ -125,9 +127,10 @@ def provider_gate_allows_claim(conn: sqlite3.Connection, provider: str, model_ti
                 WHERE provider=?
             """, (provider,))
             conn.commit()
-            log.info("Provider account %s recovered from pause", provider)
+            log.info("Provider account %s recovered from pause — deferring next claim to apply backoff", provider)
             global _rate_limit_recovery_time
             _rate_limit_recovery_time = time.time()
+            return False  # Don't allow claim on the same tick — let claim_job apply the recovery delay
         else:
             return False
 
@@ -219,7 +222,7 @@ def handle_provider_error(conn: sqlite3.Connection, job_id: int, provider: str,
     conn.commit()
     log.warning("Provider error [%s/%s] job=%d paused until %s", error_type, code, job_id, pause_until)
     try:
-        notify_rate_limited("zai-glm", pause_until)
+        notify_rate_limited(PROVIDER_NAME, pause_until)
     except Exception:
         pass
 

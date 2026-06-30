@@ -221,8 +221,11 @@ def truncate_log(text: str, max_chars: int = 12000) -> str:
 # AI review
 # ---------------------------------------------------------------------------
 
-def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
-    """Direct API call to reviewer model — guarantees JSON output, no multi-turn narrative."""
+
+
+def _call_reviewer_api(prompt: str, review_tier: str) -> tuple[dict | None, bool]:
+    """Direct API call to reviewer model — guarantees JSON output, no multi-turn narrative.
+    Returns (result, was_rate_limited)."""
     global _last_reviewer_tokens
     _last_reviewer_tokens = (0, 0)
     import urllib.request as _urllib_request
@@ -264,7 +267,7 @@ def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
         try:
             result = json.loads(text)
             if "approved" in result:
-                return result
+                return result, False
         except json.JSONDecodeError:
             pass
         # Regex fallback
@@ -272,12 +275,14 @@ def _call_reviewer_api(prompt: str, review_tier: str) -> dict | None:
         if m:
             result = json.loads(m.group(0))
             if "approved" in result:
-                return result
+                return result, False
         log.warning("Direct reviewer API: JSON not parseable (len=%d): %r", len(text), text[:200])
-        return None
+        return None, False
     except Exception as e:
+        error_text = str(e)
+        was_rate_limited = "429" in error_text or "rate limit" in error_text.lower()
         log.warning("Direct reviewer API failed: %s", e)
-        return None
+        return None, was_rate_limited
 
 
 def _filter_diff(diff: str) -> str:
@@ -321,7 +326,7 @@ def _filter_diff(diff: str) -> str:
 
 def run_ai_review(worktree_path: str, base_branch: str, title: str,
                   issue_number: int, model_alias: str, effort: str,
-                  review_tier: str, repo_cfg: dict, job: sqlite3.Row) -> dict | None:
+                  review_tier: str, repo_cfg: dict, job: sqlite3.Row) -> tuple[dict | None, bool]:
     # Fetch to ensure origin refs are present in the worktree
     git(["fetch", "origin"], cwd=worktree_path, check=False)
     # Try origin/<base_branch> first; fall back to local <base_branch>
@@ -340,7 +345,7 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
     diff = git(["diff", f"{base_sha}...HEAD"], cwd=worktree_path)
     if not diff.strip():
         log.warning("Empty diff — skipping review")
-        return {"approved": True, "severity": "none", "summary": "Empty diff", "findings": [], "merge_risk": "low"}
+        return {"approved": True, "severity": "none", "summary": "Empty diff", "findings": [], "merge_risk": "low"}, False
 
     max_diff = 30000
     if len(diff) > max_diff:
@@ -370,9 +375,12 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
 
     # Use direct API call instead of --agent to guarantee JSON output
     # --agent reviewer does multi-turn conversation and returns narrative text, not JSON
-    review_result = _call_reviewer_api(review_prompt, review_tier)
+    any_rate_limited = False
+
+    review_result, was_rl = _call_reviewer_api(review_prompt, review_tier)
+    any_rate_limited = any_rate_limited or was_rl
     if review_result is not None:
-        return review_result
+        return review_result, False
 
     # Fallback: simpler prompt, still direct API (no --agent to avoid narrative output)
     log.warning("Direct reviewer API failed, trying simplified fallback")
@@ -380,19 +388,17 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
         f'Review this diff. Respond with ONLY JSON: {{"approved": true, "severity": "none", "summary": "...", "findings": [], "merge_risk": "low"}}\n\n'
         f"Issue #{issue_number}: {title}\n\nDiff (first 5000 chars):\n{diff[:5000]}"
     )
-    review_result = _call_reviewer_api(simple_prompt, review_tier)
+    review_result, was_rl = _call_reviewer_api(simple_prompt, review_tier)
+    any_rate_limited = any_rate_limited or was_rl
     if review_result is not None:
-        return review_result
+        return review_result, False
 
-    # Last resort: auto-approve if implementation passed tests
-    log.warning("All reviewer API attempts failed — auto-approving since tests passed")
-    return {
-        "approved": True,
-        "severity": "none",
-        "summary": "Auto-approved: reviewer API unavailable but implementation passed local tests",
-        "findings": [],
-        "merge_risk": "low",
-    }
+    # All reviewer API attempts failed — return None with rate-limit flag so caller can decide
+    if any_rate_limited:
+        log.warning("All reviewer API attempts failed due to rate limit — not auto-approving")
+    else:
+        log.warning("All reviewer API attempts failed — caller will retry or mark max-retry")
+    return None, any_rate_limited
 
 
 # ---------------------------------------------------------------------------

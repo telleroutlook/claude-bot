@@ -306,7 +306,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
     total_tok_in = 0
     total_tok_out = 0
     while review_retries <= max_review:
-        review = run_ai_review(
+        review, was_rate_limited = run_ai_review(
             worktree_path=worktree_path,
             base_branch=base_branch,
             title=title,
@@ -327,6 +327,15 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             pass
 
         if review is None:
+            # Check if reviewer was rate-limited (issue #44) — handle provider error
+            if was_rate_limited:
+                log.warning("Reviewer API rate-limited — pausing job %d", job_id)
+                handle_provider_error(
+                    conn, job_id, "zai-glm",
+                    job.get("model_tier", "normal"),
+                    "rate limit in reviewer API",
+                )
+                return
             review_retries += 1
             conn.execute("UPDATE jobs SET review_retry_count=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                          (review_retries, job_id))
@@ -370,8 +379,13 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             f"Summary: {review.get('summary', '')}\n\n"
             f"Address the findings without weakening tests or expanding scope.\nDo not run git or gh.\n"
         )
-        _, _, _, _ = run_claude(prompt=fix_prompt, worktree_path=worktree_path, model_alias=model_alias,
+        _review_fix_ok, _review_fix_out, _, _ = run_claude(prompt=fix_prompt, worktree_path=worktree_path, model_alias=model_alias,
                    effort=effort, agent="implementer", max_turns=20, repo_cfg=repo_cfg, job=job)
+        if not _review_fix_ok and any(x in _review_fix_out for x in ["rate limit", "429", "quota"]):
+            log.warning("Review fix hit rate limit — pausing job %d (issue #44)", job_id)
+            handle_provider_error(conn, job_id, "zai-glm",
+                                  job.get("model_tier", "normal"), _review_fix_out)
+            return
         git(["add", "-A"], cwd=worktree_path)
         diff_check = git(["diff", "--cached", "--stat"], cwd=worktree_path)
         if diff_check.strip():
@@ -946,6 +960,11 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         )
         total_tok_in += tok_in
         total_tok_out += tok_out
+        if not _ci_fix_unused and any(x in _ci_fix_out for x in ["rate limit", "429", "quota"]):
+            log.warning("Remote CI fix hit rate limit — pausing job %d (issue #44)", job_id)
+            wip_checkpoint(worktree_path, issue_number)
+            handle_provider_error(conn, job_id, "zai-glm", model_tier, _ci_fix_out)
+            return
         commit_and_push(worktree_path, f"{title} (ci-fix-{remote_ci_retries})", issue_number, branch, base_branch)
         head_sha = get_pr_head_sha(repo, pr_number)
         conn.execute("UPDATE jobs SET pr_head_sha=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
