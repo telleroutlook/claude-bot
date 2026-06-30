@@ -41,6 +41,25 @@ _RATE_LIMIT_RECOVERY_DELAY = 30  # seconds to wait between jobs after rate limit
 REPO_CIRCUIT_BREAKER_THRESHOLD = int(os.environ.get("REPO_CIRCUIT_BREAKER_THRESHOLD", "3"))
 REPO_CIRCUIT_BREAKER_PAUSE_HOURS = int(os.environ.get("REPO_CIRCUIT_BREAKER_PAUSE_HOURS", "24"))
 
+# Infrastructure failure reasons that should NOT trigger the repo circuit breaker.
+# These are bot/operator errors, not problems with the target repo's code.
+INFRA_FAILURE_REASONS = frozenset({
+    "review returned no parseable json",
+    "worktree setup failed",
+    "git push failed",
+    "rate_limited",
+    "provider_blocked",
+    "discuss_only",
+    "permanently_excluded",
+    "repo_not_registered",
+    "bare_repo_path",
+    "unhandled exception",
+    "keyerror",
+    "hard_timeout",
+    "review json extraction",
+    "max_retry_review",
+})
+
 
 # ---------------------------------------------------------------------------
 # Provider error classification
@@ -269,15 +288,12 @@ def repo_circuit_open(conn: sqlite3.Connection, repo: str) -> bool:
 
 def record_repo_failure(conn: sqlite3.Connection, repo: str, reason: str):
     # Don't trip circuit breaker on infrastructure errors — only real code failures
-    INFRA_ERROR_PATTERNS = (
-        "discuss_only", "permanently_excluded", "repo_not_registered",
-        "bare_repo_path", "unhandled exception", "KeyError", "hard_timeout",
-        "Review returned no parseable JSON",  # review infrastructure failure, not code failure
-        "review JSON extraction",
-        "max_retry_review",
-    )
-    if any(p.lower() in reason.lower() for p in INFRA_ERROR_PATTERNS):
-        log.debug("Skipping circuit breaker update — infrastructure error, not business failure: %s", reason[:100])
+    reason_lower = reason.lower()
+    if any(pattern in reason_lower for pattern in INFRA_FAILURE_REASONS):
+        log.info(
+            "Circuit breaker NOT triggered — failure classified as infrastructure error (not repo fault): %s",
+            reason[:100],
+        )
         return
 
     from datetime import timedelta
