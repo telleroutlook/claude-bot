@@ -1121,13 +1121,22 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row, provider: str | None
     # failures to determine if the issue is already resolved (issue #84).
     diff_lines = combined.count("\n") + 1 if combined else 0
     if diff_lines < 3:
-        # Increment consecutive empty-diff counter
-        consecutive = (job["consecutive_empty_diff_count"] or 0) + 1
+        # Increment consecutive empty-diff counter (issue #172 fix):
+        # Count empty diffs across ALL jobs for the same (repo, issue_number)
+        # pair. Scheduler creates a new job row each retry, so a per-job
+        # counter can never exceed 1 and RESOLVED judgment never triggers.
+        prior = conn.execute(
+            "SELECT COALESCE(MAX(consecutive_empty_diff_count), 0) FROM jobs "
+            "WHERE repo=? AND issue_number=?",
+            (repo, issue_number),
+        ).fetchone()
+        consecutive = (prior[0] if prior else 0) + 1
         conn.execute(
             "UPDATE jobs SET consecutive_empty_diff_count=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (consecutive, job_id),
         )
         conn.commit()
+        log.info("empty-diff counter for %s#%d: %d", repo, issue_number, consecutive)
 
         threshold = int(os.environ.get("EMPTY_DIFF_JUDGE_THRESHOLD", "2"))
         if consecutive >= threshold and repo_cfg.get("mode") != "discuss_only":
