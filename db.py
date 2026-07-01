@@ -100,6 +100,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   last_ci_log_path TEXT,
   last_review_json TEXT,
 
+  severity TEXT DEFAULT NULL,
+  severity_reason TEXT DEFAULT '',
+
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -591,6 +594,65 @@ def compute_autonomy(conn: sqlite3.Connection) -> dict:
         "definition": (
             "share of resolved issues completed end-to-end with no human "
             "intervention = merged / (merged + gave_up + discuss_only_mode)"
+        ),
+    }
+
+
+def compute_severity_breakdown(conn: sqlite3.Connection) -> dict:
+    """Compute severity distribution across all jobs (issue #96).
+
+    Returns a dict with the count per severity level, the weighted average
+    severity score, and the same breakdowns for today. Severity is an
+    orthogonal dimension to priority: priority is scheduling order, severity
+    is inherent impact.
+
+    Severity levels and numeric weights:
+        critical = 5, high = 4, medium = 3, low = 2, trivial = 1
+    """
+    VALID_SEVERITIES = ("critical", "high", "medium", "low", "trivial")
+    WEIGHTS = {"critical": 5, "high": 4, "medium": 3, "low": 2, "trivial": 1}
+
+    rows = conn.execute("""
+        SELECT severity, COUNT(*) as cnt,
+               SUM(CASE WHEN DATE(created_at)=DATE('now') THEN 1 ELSE 0 END) as cnt_today
+        FROM jobs
+        WHERE severity IS NOT NULL
+        GROUP BY severity
+    """).fetchall()
+
+    breakdown = {s: 0 for s in VALID_SEVERITIES}
+    breakdown_today = {s: 0 for s in VALID_SEVERITIES}
+    total_weighted = 0
+    total_count = 0
+    total_weighted_today = 0
+    total_count_today = 0
+
+    for r in rows:
+        sev = r["severity"]
+        if sev in breakdown:
+            cnt = r["cnt"]
+            cnt_today = r["cnt_today"]
+            breakdown[sev] = cnt
+            breakdown_today[sev] = cnt_today
+            total_weighted += WEIGHTS[sev] * cnt
+            total_count += cnt
+            total_weighted_today += WEIGHTS[sev] * cnt_today
+            total_count_today += cnt_today
+
+    avg_score = round(total_weighted / total_count, 2) if total_count > 0 else None
+    avg_score_today = round(total_weighted_today / total_count_today, 2) if total_count_today > 0 else None
+
+    return {
+        "breakdown": breakdown,
+        "breakdown_today": breakdown_today,
+        "avg_score": avg_score,
+        "avg_score_today": avg_score_today,
+        "total_assessed": total_count,
+        "total_assessed_today": total_count_today,
+        "levels": {s: w for s, w in WEIGHTS.items()},
+        "definition": (
+            "severity is orthogonal to priority: priority = scheduling order, "
+            "severity = inherent impact (critical=5, high=4, medium=3, low=2, trivial=1)"
         ),
     }
 
