@@ -123,6 +123,22 @@ def _handle_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, _handle_sigterm)
 signal.signal(signal.SIGHUP, _handle_sigterm)
 
+# Self-update takes priority over any task (issue #189). While
+# bin/self-update.sh deploys new code it touches this flag file; the worker
+# defers claiming new jobs until the deploy completes and systemd restarts it
+# with the new code, so the bot's own improvements always run before any task.
+SELF_UPDATE_PENDING_FLAG = os.environ.get(
+    "SELF_UPDATE_PENDING_FLAG", "/srv/claude-bot/watchdog/self-update.pending")
+
+
+def _self_update_pending() -> bool:
+    """True when a self-update deploy is in progress (issue #189)."""
+    try:
+        return os.path.isfile(SELF_UPDATE_PENDING_FLAG)
+    except OSError:
+        return False
+
+
 MIN_CLAUDE_VERSION = (2, 1, 181)
 
 
@@ -1617,6 +1633,14 @@ def dependencies_satisfied(conn: sqlite3.Connection, job_id: int) -> tuple[bool,
 
 
 def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
+    # Self-update takes priority over any task (issue #189): if a deploy is in
+    # progress, defer claiming so an imminent restart never interrupts a job
+    # started on stale code. Returning None keeps the worker idle until the
+    # deploy completes and systemd restarts it with the new code.
+    if _self_update_pending():
+        log.info("Deferring job claim — self-update pending")
+        return None
+
     provider = "zai-glm"
 
     import provider as _prov

@@ -6,9 +6,11 @@
 # synthetic databases and assert which conditions block a deploy.
 #
 # These tests cover the safety-critical behaviour: the bot must NEVER deploy
-# while a job is running, while a low-priority job is waiting, while a provider
-# is rate-limited, within the anti-flap window, or while a self-edit lock is
-# held — and must fail CLOSED when the DB cannot be queried.
+# while a low-priority job is waiting, while a provider is rate-limited, within
+# the anti-flap window, or while a self-edit lock is held — and must fail
+# CLOSED when the DB cannot be queried. A 'running' job no longer blocks a
+# deploy (issue #189); it is drained (reset to 'pending' + worker stopped)
+# just before the deploy instead.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -58,10 +60,11 @@ echo "── self-update deploy gate tests ──"
 # 1. Idle + healthy → deploy.
 T="$(setup)";                                    assert_deploy "$T" "idle and healthy deploys"
 
-# 2. A running job blocks.
+# 2. A running job does NOT block deploy any more (issue #189) — it is drained
+#    (reset to 'pending' + worker stopped) just before the deploy instead.
 T="$(setup)"
 sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
-assert_skip "$T" "running job blocks deploy"
+assert_deploy "$T" "running job no longer blocks deploy (drained instead)"
 
 # 3. A low-priority pending job blocks.
 T="$(setup)"
@@ -469,10 +472,10 @@ fi
 # 22. Force gate: idle → deploy.
 T="$(setup)"; assert_force_deploy "$T" "force gate: idle deploys"
 
-# 23. Force gate: running job STILL blocks (hard gate).
+# 23. Force gate: running job does NOT block any more (issue #189) — drained.
 T="$(setup)"
 sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
-assert_force_skip "$T" "force gate: running job still blocks"
+assert_force_deploy "$T" "force gate: running job no longer blocks (drained)"
 
 # 24. Force gate: active self-edit lock STILL blocks (hard gate).
 T="$(setup)"
@@ -586,7 +589,9 @@ else
     bad "soft gate block with expired stall should trigger force deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|DRY_RUN' || echo '(no matching log)')"
 fi
 
-# 31. Integration: hard gate blocks, stall expired → force deploy still blocked.
+# 31. Integration: a running job no longer blocks a deploy (issue #189). The
+#     job is drained (reset to pending) during the real deploy; in DRY_RUN the
+#     deploy simply proceeds past the gate.
 T="$(setup)"
 sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
 echo "$(( $(date +%s) - 3700 ))" > "$T/watchdog/self-update.stall"
@@ -622,10 +627,10 @@ log_output=$(
         main
     ) 2>&1 || true
 )
-if echo "$log_output" | grep -q "force deploy blocked by hard gates"; then
-    ok "hard gate block with expired stall → force deploy still blocked"
+if echo "$log_output" | grep -q "DRY_RUN: would"; then
+    ok "running job no longer blocks deploy — drained instead (issue #189)"
 else
-    bad "hard gate block with expired stall should block force deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|GATE' || echo '(no matching log)')"
+    bad "running job should not block deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|GATE\|DRY_RUN' || echo '(no matching log)')"
 fi
 
 # 32. Gate passes normally → stall file cleared.

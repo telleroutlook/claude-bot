@@ -5,17 +5,25 @@
 # When the source clone ($SRC_REPO, default /root/github/claude-bot) falls
 # behind origin/main, this script deploys the new code to the live bot
 # ($DEPLOY_DIR, default /srv/claude-bot) and restarts the services that run
-# that code — but only once a deploy gate proves the bot is idle and healthy,
-# so a self-update never interrupts a running job or a rate-limited provider.
+# that code.
+#
+# Self-update takes PRIORITY over running tasks (issue #189): the bot's own
+# improvements must always precede the work it is doing. So instead of
+# refusing to deploy while a job is running, this script:
+#   1. Publishes an "update pending" flag so workers defer new claims.
+#   2. Drains in-flight work: resets every 'running' job back to 'pending'
+#      (reclaimed with new code after the restart) and stops the workers so
+#      they cannot keep executing known-broken code during the deploy.
+#   3. Deploys (rsync + py_compile + migrations) and restarts services.
 #
 # Deploy gate (ALL must be true, fails CLOSED on DB errors):
-#   1. No jobs in 'running' state.
-#   2. No 'pending'/'fixing' jobs with priority < $LOW_PRIORITY_CEIL (low-pri
+#   1. No 'pending'/'fixing' jobs with priority < $LOW_PRIORITY_CEIL (low-pri
 #      docs work can wait for an idle window).
-#   3. provider_account_state is 'ok' (no provider rate_limited, etc.).
-#   4. Last successful self-update was > $ANTIFLAP_SEC ago (anti-flap).
-#   5. No active self-edit locks — a worker is editing the bot itself, so a
+#   2. provider_account_state is 'ok' (no provider rate_limited, etc.).
+#   3. Last successful self-update was > $ANTIFLAP_SEC ago (anti-flap).
+#   4. No active self-edit locks — a worker is editing the bot itself, so a
 #      restart would swap code out from under it (issue #6 safety guard).
+#   ('running' jobs no longer gate a deploy — they are drained first.)
 #
 # Safety:
 #   * Before mutating anything, a snapshot of the live code is taken at
@@ -57,6 +65,13 @@ RESTART_SERVICES=(claude-scheduler claude-worker@1 claude-webhook)
 # Services that must be 'active' afterwards: the restarted set + feishu-bot
 # (the 4th long-running Python service that shares the deployed code).
 VERIFY_SERVICES=(claude-scheduler claude-worker@1 claude-webhook claude-feishu-bot)
+# Worker services that execute jobs and must be DRAINED before a deploy so
+# they cannot keep running old code while new code is rsync'd in (issue #189).
+WORKER_SERVICES=(claude-worker@1)
+# Self-update pending flag (issue #189). While this file exists, workers defer
+# claiming new jobs so an imminent restart never interrupts a freshly-started
+# task and the bot's own improvements always precede new work.
+UPDATE_PENDING_FLAG="${SELF_UPDATE_UPDATE_PENDING_FLAG:-$LOG_DIR/self-update.pending}"
 
 DRY_RUN="${DRY_RUN:-0}"
 
@@ -95,18 +110,11 @@ check_gate() {
 
     local n
 
-    # 1. No jobs in 'running' state.
-    n=$(_count "SELECT COUNT(*) FROM jobs WHERE state='running';")
-    if [ "$n" = "ERR" ]; then
-        log "GATE FAIL (fail-closed): cannot query running jobs from $DB_PATH"
-        return 1
-    fi
-    if [ "$n" -gt 0 ]; then
-        log "GATE SKIP: $n job(s) in running state"
-        return 1
-    fi
+    # NOTE (issue #189): 'running' jobs no longer gate a deploy. In-flight work
+    # is drained (reset to 'pending' + worker stopped) just before the deploy,
+    # so the bot's own improvements always take priority over running tasks.
 
-    # 2. No pending/fixing jobs with priority < LOW_PRIORITY_CEIL.
+    # 1. No pending/fixing jobs with priority < LOW_PRIORITY_CEIL.
     n=$(_count "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing') AND priority < $LOW_PRIORITY_CEIL;")
     if [ "$n" = "ERR" ]; then
         log "GATE FAIL (fail-closed): cannot query low-priority pending jobs"
@@ -117,7 +125,7 @@ check_gate() {
         return 1
     fi
 
-    # 3. provider_account_state must be 'ok' (no rate_limited provider).
+    # 2. provider_account_state must be 'ok' (no rate_limited provider).
     n=$(_count "SELECT COUNT(*) FROM provider_account_state WHERE status != 'ok';")
     if [ "$n" = "ERR" ]; then
         log "GATE FAIL (fail-closed): cannot query provider_account_state"
@@ -128,7 +136,7 @@ check_gate() {
         return 1
     fi
 
-    # 4. Anti-flap: last successful deploy must be > ANTIFLAP_SEC ago.
+    # 3. Anti-flap: last successful deploy must be > ANTIFLAP_SEC ago.
     if [ -f "$STATE_FILE" ]; then
         local last now delta
         last=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
@@ -141,7 +149,7 @@ check_gate() {
         fi
     fi
 
-    # 5. Safety: no active self-edit locks (a worker is editing the bot itself).
+    # 4. Safety: no active self-edit locks (a worker is editing the bot itself).
     n=$(_count "SELECT COUNT(*) FROM self_edit_locks WHERE status='active';")
     if [ "$n" != "ERR" ] && [ "$n" -gt 0 ]; then
         log "GATE SKIP: $n active self-edit lock(s)"
@@ -160,7 +168,8 @@ check_gate() {
 # queue), the bot may never self-update.  After STALL_FORCE_SEC seconds of
 # consecutive gate blocks we bypass the "soft" gates (low-priority pending
 # jobs, provider status, anti-flap) while still enforcing the "hard" safety
-# gates: no running jobs and no active self-edit locks.
+# gate: no active self-edit locks. ('running' jobs no longer block any deploy
+# — they are drained first; see issue #189.)
 
 record_gate_skip() {
     # Write the current epoch to STALL_FILE only on the FIRST consecutive
@@ -191,9 +200,11 @@ stall_duration() {
 check_gate_force() {
     # Reduced gate for the staleness fallback.  Only the truly dangerous
     # conditions block a forced deploy:
-    #   1. No jobs in 'running' state (restarting mid-job is unsafe).
-    #   2. No active self-edit locks (swapping code under an editor is unsafe).
-    #   3. DB must be queryable (fail-closed).
+    #   1. No active self-edit locks (swapping code under an editor is unsafe).
+    #   2. DB must be queryable (fail-closed).
+    #
+    # 'running' jobs no longer block any deploy (issue #189) — they are drained
+    # (reset to 'pending' + worker stopped) before the deploy.
     #
     # Soft gates intentionally bypassed:
     #   - low-priority pending/fixing jobs
@@ -202,18 +213,7 @@ check_gate_force() {
 
     local n
 
-    # 1. No jobs in 'running' state.
-    n=$(_count "SELECT COUNT(*) FROM jobs WHERE state='running';")
-    if [ "$n" = "ERR" ]; then
-        log "GATE FORCE FAIL (fail-closed): cannot query running jobs from $DB_PATH"
-        return 1
-    fi
-    if [ "$n" -gt 0 ]; then
-        log "GATE FORCE SKIP: $n job(s) in running state"
-        return 1
-    fi
-
-    # 2. No active self-edit locks.
+    # 1. No active self-edit locks.
     n=$(_count "SELECT COUNT(*) FROM self_edit_locks WHERE status='active';")
     if [ "$n" != "ERR" ] && [ "$n" -gt 0 ]; then
         log "GATE FORCE SKIP: $n active self-edit lock(s)"
@@ -230,8 +230,9 @@ check_gate_force() {
 # An operator (or automated process) can touch $URGENT_FLAG to signal that a
 # self-update should be deployed on the very next cycle, bypassing all "soft"
 # gates (low-priority pending jobs, provider status, anti-flap cooldown).
-# Hard safety gates (no running jobs, no active self-edit locks, DB must be
-# queryable) are still enforced — nothing can override those.
+# Hard safety gates (no active self-edit locks, DB must be queryable) are still
+# enforced — nothing can override those. ('running' jobs no longer block any
+# deploy; they are drained first — see issue #189.)
 
 check_urgent_flag() {
     # Returns 0 if the urgent flag file exists, 1 otherwise.
@@ -240,6 +241,74 @@ check_urgent_flag() {
 
 clear_urgent_flag() {
     rm -f "$URGENT_FLAG"
+}
+
+# ---------------------------------------------------------------------------
+# Self-update priority: pending flag + drain (issue #189)
+# ---------------------------------------------------------------------------
+# The bot's own improvements must precede any task it runs. Once an update is
+# available we (a) publish an "update pending" flag so workers defer new
+# claims, and (b) drain in-flight work — reset every 'running' job back to
+# 'pending' (reclaimed with new code after the restart) and stop the workers
+# so they cannot keep executing the old code during the deploy.
+
+set_update_pending() {
+    # Publish the flag read by worker.claim_job(). Best-effort: a flag write
+    # must never abort a deploy.
+    : > "$UPDATE_PENDING_FLAG" 2>/dev/null || true
+}
+
+clear_update_pending() {
+    rm -f "$UPDATE_PENDING_FLAG" 2>/dev/null || true
+}
+
+reset_running_jobs_to_pending() {
+    # Reset every 'running' job back to 'pending' so a freshly-restarted worker
+    # (with new code) reclaims it. Idempotent with the worker's own SIGTERM
+    # lease-release. Returns 0 on success (or when sqlite/DB is unavailable),
+    # 1 on DB error.
+    if ! command -v sqlite3 >/dev/null 2>&1; then return 0; fi
+    if [ ! -f "$DB_PATH" ]; then return 0; fi
+    if ! sqlite3 "$DB_PATH" "
+        UPDATE jobs SET state='pending', stage='self_update_drain',
+            lease_owner=NULL, lease_expires_at=NULL,
+            updated_at=CURRENT_TIMESTAMP
+        WHERE state='running';
+    " 2>>"$LOG_FILE"; then
+        return 1
+    fi
+    return 0
+}
+
+drain_running_jobs() {
+    # Self-update takes priority over running tasks (issue #189). Reset any
+    # 'running' job to 'pending' (reclaimed after the restart) and signal
+    # workers to stop so they cannot keep executing old code during the deploy.
+    # systemctl is best-effort (absent in tests); the worker unit's
+    # TimeoutStopSec guarantees the old worker is replaced even if it ignores
+    # SIGTERM.
+    local n
+    n=$(_count "SELECT COUNT(*) FROM jobs WHERE state='running';")
+    if [ "$n" = "ERR" ]; then
+        log "DRAIN: cannot query running jobs — proceeding"
+        n=0
+    fi
+    if [ "$n" -gt 0 ]; then
+        log "DRAIN: $n running job(s) — resetting to pending before deploy"
+    fi
+    reset_running_jobs_to_pending || log "DRAIN: could not reset running jobs (continuing)"
+    if [ "$n" -gt 0 ]; then
+        log "DRAIN: running job(s) reset to pending — will be reclaimed after restart"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        local svc
+        for svc in "${WORKER_SERVICES[@]}"; do
+            if systemctl kill --signal=SIGTERM "$svc" >/dev/null 2>&1; then
+                log "DRAIN: sent SIGTERM to $svc"
+            fi
+        done
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -563,6 +632,12 @@ last known-good snapshot, so it should still be operational.
 main() {
     mkdir -p "$LOG_DIR"
 
+    # Never leave the "update pending" flag set after this run completes —
+    # otherwise workers would defer claiming forever (issue #189). The flag is
+    # only published during the active deploy window below; this trap clears it
+    # on every exit path (success, failure, or signal-induced termination).
+    trap 'clear_update_pending' EXIT
+
     # Prevent overlapping runs (a deploy takes >= 30s plus compile/restart).
     exec 9>"$LOCK_FILE"
     if ! flock -n 9; then
@@ -650,10 +725,17 @@ main() {
 
     # --- Step 4: deploy -----------------------------------------------------
     if [ "$DRY_RUN" = "1" ]; then
-        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, sync migration checksums, then restart: ${RESTART_SERVICES[*]}"
+        log "DRY_RUN: would drain running jobs, snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, sync migration checksums, then restart: ${RESTART_SERVICES[*]}"
         log "=== self-update DRY_RUN end (no changes made) ==="
         return 0
     fi
+
+    # 4.0 Self-update takes priority over running tasks (issue #189): publish
+    #     the pending flag (workers defer new claims) and drain in-flight work
+    #     (reset running→pending + stop workers) BEFORE touching any code, so
+    #     the bot's own improvements always precede new work.
+    set_update_pending
+    drain_running_jobs
 
     # 4a. snapshot
     if ! take_snapshot; then
