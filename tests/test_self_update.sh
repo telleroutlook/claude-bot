@@ -734,6 +734,243 @@ else
     bad "some bin/*.sh files lost execute permission after deploy_code"
 fi
 
+# ── Tests for issue #108: urgent self-update flag ────────────────────────────
+#
+# When $URGENT_FLAG exists, the self-update script must bypass all "soft"
+# gates (low-priority pending jobs, provider status, anti-flap cooldown)
+# immediately — without waiting for the STALL_FORCE_SEC timeout.
+# Hard safety gates (running jobs, active self-edit locks, DB queryable)
+# are still enforced.
+
+echo ""
+echo "── issue #108: urgent self-update flag ──"
+
+# Helper: run check_urgent_flag in a subshell with paths redirected.
+run_check_urgent() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export SELF_UPDATE_URGENT_FLAG="$tmp/watchdog/self-update.urgent"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        if check_urgent_flag; then exit 0; else exit 1; fi
+    )
+}
+
+# Helper: run clear_urgent_flag in a subshell with paths redirected.
+run_clear_urgent() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export SELF_UPDATE_URGENT_FLAG="$tmp/watchdog/self-update.urgent"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        clear_urgent_flag
+    )
+}
+
+# 36. check_urgent_flag returns false when flag file does not exist.
+T="$(setup)"
+if run_check_urgent "$T" 2>/dev/null; then
+    bad "check_urgent_flag should return false when flag file absent"
+else
+    ok "check_urgent_flag returns false when flag file absent"
+fi
+
+# 37. check_urgent_flag returns true when flag file exists.
+T="$(setup)"
+touch "$T/watchdog/self-update.urgent"
+if run_check_urgent "$T"; then
+    ok "check_urgent_flag returns true when flag file present"
+else
+    bad "check_urgent_flag should return true when flag file present"
+fi
+
+# 38. clear_urgent_flag removes the flag file.
+T="$(setup)"
+touch "$T/watchdog/self-update.urgent"
+run_clear_urgent "$T"
+if [ ! -f "$T/watchdog/self-update.urgent" ]; then
+    ok "clear_urgent_flag removes the flag file"
+else
+    bad "clear_urgent_flag should remove the flag file"
+fi
+
+# 39. Urgent flag + rate-limited provider → force deploy (soft gate bypassed).
+#     The check_gate function returns SKIP for rate-limited provider,
+#     but the urgent flag should cause the script to use check_gate_force
+#     which bypasses soft gates. We verify via full main() in DRY_RUN.
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "UPDATE provider_account_state SET status='rate_limited' WHERE provider='zai-glm';"
+touch "$T/watchdog/self-update.urgent"
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=1
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+        export SELF_UPDATE_URGENT_FLAG="$T/watchdog/self-update.urgent"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        # Create a fake git repo where HEAD != origin/main
+        mkdir -p "$T/src"
+        git -C "$T/src" init -q
+        git -C "$T/src" commit --allow-empty -q -m "init"
+        local_sha=$(git -C "$T/src" rev-parse HEAD)
+        echo "file_b" > "$T/src/file_b"
+        git -C "$T/src" add file_b
+        git -C "$T/src" commit -q -m "commit B"
+        git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src" remote remove origin 2>/dev/null || true
+        git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+        # Set origin/main back to first commit so HEAD != origin/main
+        git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "URGENT.*bypassing soft gates"; then
+    ok "urgent flag causes soft gate bypass when rate-limited"
+else
+    bad "urgent flag should cause soft gate bypass, got: $(echo "$log_output" | grep -i 'URGENT\|GATE' || echo '(no matching log)')"
+fi
+
+# 40. Urgent flag + running job → still blocked (hard gate enforced).
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
+touch "$T/watchdog/self-update.urgent"
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=1
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+        export SELF_UPDATE_URGENT_FLAG="$T/watchdog/self-update.urgent"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        # Create a fake git repo where HEAD != origin/main
+        mkdir -p "$T/src"
+        git -C "$T/src" init -q
+        git -C "$T/src" commit --allow-empty -q -m "init"
+        local_sha=$(git -C "$T/src" rev-parse HEAD)
+        echo "file_b" > "$T/src/file_b"
+        git -C "$T/src" add file_b
+        git -C "$T/src" commit -q -m "commit B"
+        git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src" remote remove origin 2>/dev/null || true
+        git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "URGENT.*blocked by hard gates"; then
+    ok "urgent flag still blocked by running job (hard gate)"
+else
+    bad "urgent flag should still be blocked by running job, got: $(echo "$log_output" | grep -i 'URGENT\|GATE\|FORCE' || echo '(no matching log)')"
+fi
+
+# 41. Urgent flag + active self-edit lock → still blocked (hard gate enforced).
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO self_edit_locks(status) VALUES('active');"
+touch "$T/watchdog/self-update.urgent"
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=1
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+        export SELF_UPDATE_URGENT_FLAG="$T/watchdog/self-update.urgent"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        # Create a fake git repo where HEAD != origin/main
+        mkdir -p "$T/src"
+        git -C "$T/src" init -q
+        git -C "$T/src" commit --allow-empty -q -m "init"
+        local_sha=$(git -C "$T/src" rev-parse HEAD)
+        echo "file_b" > "$T/src/file_b"
+        git -C "$T/src" add file_b
+        git -C "$T/src" commit -q -m "commit B"
+        git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src" remote remove origin 2>/dev/null || true
+        git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "URGENT.*blocked by hard gates"; then
+    ok "urgent flag still blocked by self-edit lock (hard gate)"
+else
+    bad "urgent flag should still be blocked by self-edit lock, got: $(echo "$log_output" | grep -i 'URGENT\|GATE\|FORCE' || echo '(no matching log)')"
+fi
+
+# 42. No urgent flag + rate-limited provider → normal stall flow (not urgent).
+#     Verifies that without the urgent flag, the script goes through the
+#     normal stall path rather than the urgent path.
+T="$(setup)"
+sqlite3 "$T/db.sqlite3" "UPDATE provider_account_state SET status='rate_limited' WHERE provider='zai-glm';"
+# Do NOT create the urgent flag.
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=1
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_STALL_FILE="$T/watchdog/self-update.stall"
+        export SELF_UPDATE_URGENT_FLAG="$T/watchdog/self-update.urgent"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        export SELF_UPDATE_STALL_FORCE_SEC=3600
+        # Create a fake git repo where HEAD != origin/main
+        mkdir -p "$T/src"
+        git -C "$T/src" init -q
+        git -C "$T/src" commit --allow-empty -q -m "init"
+        local_sha=$(git -C "$T/src" rev-parse HEAD)
+        echo "file_b" > "$T/src/file_b"
+        git -C "$T/src" add file_b
+        git -C "$T/src" commit -q -m "commit B"
+        git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src" remote remove origin 2>/dev/null || true
+        git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+        git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "URGENT"; then
+    bad "no urgent flag present — should NOT log URGENT"
+else
+    ok "no urgent flag — normal stall flow (no URGENT log)"
+fi
+
 echo ""
 echo "──"
 echo "results: $PASS passed, $FAIL failed"
