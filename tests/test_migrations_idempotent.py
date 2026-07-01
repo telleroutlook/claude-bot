@@ -138,18 +138,18 @@ class TestMigrationsIdempotent(unittest.TestCase):
             # Create a new migration that tries to add a column that already exists
             custom_dir = Path(tmpdir) / "migrations"
             custom_dir.mkdir()
-            (custom_dir / "008_redundant_column.sql").write_text(
+            (custom_dir / "900_redundant_column.sql").write_text(
                 "ALTER TABLE jobs ADD COLUMN crash_loop_count INTEGER NOT NULL DEFAULT 0;\n"
             )
 
             # Should not raise — the column already exists but is silently skipped
             run_migrations(conn, custom_dir)
 
-            # Migration 008 should be recorded as applied
+            # Migration 900 should be recorded as applied
             applied = conn.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()
-            self.assertIn(8, [r["version"] for r in applied])
+            self.assertIn(900, [r["version"] for r in applied])
 
             conn.close()
 
@@ -184,13 +184,14 @@ class TestMigrationsIdempotent(unittest.TestCase):
 
             conn.close()
 
-    def test_checksum_mismatch_on_applied_migration_does_not_crash(self):
-        """A checksum mismatch on an already-applied migration is non-fatal.
+    def test_checksum_mismatch_on_applied_migration_raises(self):
+        """A checksum mismatch on an already-applied migration raises MigrationError.
 
         When a migration file's content changes after it was applied (e.g.
-        updated comments or formatting), run_migrations should log a warning,
-        update the recorded checksum, and continue — not raise MigrationError.
-        Regression test for issue #183.
+        updated comments, formatting, or tampering), run_migrations must raise
+        MigrationError to prevent undetected schema corruption.  Intentional
+        checksum reconciliation is handled separately by sync_migration_checksums()
+        in self-update.sh.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test.db")
@@ -227,28 +228,26 @@ class TestMigrationsIdempotent(unittest.TestCase):
             ).hexdigest()
             self.assertNotEqual(original_checksum, new_checksum)
 
-            # Re-run migrations — should NOT raise MigrationError
-            run_migrations(conn, custom_dir)
+            # Re-run migrations — MUST raise MigrationError
+            with self.assertRaises(MigrationError) as ctx:
+                run_migrations(conn, custom_dir)
+            self.assertIn("checksum", str(ctx.exception).lower())
+            self.assertIn("version 2", str(ctx.exception))
 
-            # The recorded checksum should have been updated to the new one
+            # The recorded checksum must NOT have been silently updated
             row = conn.execute(
                 "SELECT checksum FROM schema_migrations WHERE version = 2"
             ).fetchone()
-            self.assertEqual(row["checksum"], new_checksum,
-                             "Recorded checksum should be updated to match file")
-
-            # A third run should be a clean no-op (no warning, no checksum change)
-            run_migrations(conn, custom_dir)
-            row = conn.execute(
-                "SELECT checksum FROM schema_migrations WHERE version = 2"
-            ).fetchone()
-            self.assertEqual(row["checksum"], new_checksum)
+            self.assertEqual(row["checksum"], original_checksum,
+                             "Recorded checksum must remain unchanged on mismatch")
 
             conn.close()
 
-    def test_checksum_mismatch_with_pending_migration_applies_pending(self):
-        """Pending migrations with higher versions are still applied even if
-        an earlier applied migration has a checksum mismatch."""
+    def test_checksum_mismatch_with_pending_migration_raises(self):
+        """A checksum mismatch on an already-applied migration raises
+        MigrationError immediately, even if higher-version migrations are
+        pending.  This prevents silently running new migrations against a
+        database whose earlier migration history cannot be verified."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test.db")
             conn = sqlite3.connect(db_path)
@@ -278,19 +277,24 @@ class TestMigrationsIdempotent(unittest.TestCase):
                 "ALTER TABLE jobs ADD COLUMN test_col_x TEXT DEFAULT '';\n"
             )
 
-            # Run migrations — 002 checksum mismatch should not block 003
-            run_migrations(conn, custom_dir)
+            # Run migrations — MUST raise MigrationError before reaching 003
+            with self.assertRaises(MigrationError) as ctx:
+                run_migrations(conn, custom_dir)
+            self.assertIn("checksum", str(ctx.exception).lower())
 
+            # Verify migration 003 was NOT applied
             applied = [r["version"] for r in conn.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()]
-            self.assertIn(3, applied, "Pending migration 003 should be applied")
+            self.assertNotIn(3, applied,
+                             "Pending migration must not be applied after "
+                             "checksum mismatch on an earlier migration")
 
-            # Verify new column exists
+            # Verify new column does NOT exist
             cols = [r[1] for r in conn.execute(
                 "PRAGMA table_info(jobs)"
             ).fetchall()]
-            self.assertIn("test_col_x", cols)
+            self.assertNotIn("test_col_x", cols)
 
             conn.close()
 

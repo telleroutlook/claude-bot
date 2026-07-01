@@ -382,10 +382,10 @@ def run_migrations(conn, migrations_dir=None) -> None:
       recorded, in ascending version order. Each migration file is wrapped in
       its own BEGIN; ... COMMIT; transaction.
     - Records a SHA256 checksum of each applied file's contents.
-    - Warns (but does not abort) if an already-applied migration's checksum
-      changed: the recorded checksum is updated to the new value and the
-      migration is skipped.  This allows deployments that update migration
-      file formatting/comments to proceed without crashing the worker.
+    - Raises :class:`MigrationError` if an already-applied migration's
+      checksum changed (immutable checksums).  Intentional checksum
+      reconciliation after a deploy is the responsibility of
+      ``sync_migration_checksums()`` in ``self-update.sh``.
     - Idempotent: re-running against an up-to-date DB is a no-op.
     - A failed migration is rolled back (no partial state).
     - A pre-framework legacy DB (tables present, no recorded migrations) is
@@ -420,34 +420,24 @@ def run_migrations(conn, migrations_dir=None) -> None:
         checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
 
         # Already applied — verify the checksum is unchanged (immutable).
+        # On mismatch, raise MigrationError: the file may have been tampered
+        # with or accidentally modified.  Intentional checksum reconciliation
+        # after a deploy is handled by sync_migration_checksums() in
+        # self-update.sh, not here.
         if version in applied:
             if applied[version] != checksum:
                 _append_migration_log(
                     f"{datetime.now(timezone.utc).isoformat()} "
-                    f"version={version} file={filename} status=CHECKSUM_UPDATED "
+                    f"version={version} file={filename} status=CHECKSUM_MISMATCH "
                     f"recorded={applied[version]} actual={checksum}"
                 )
-                log.warning(
-                    "Migration %s (version %d) checksum changed "
-                    "(recorded=%s…, actual=%s…) — migration already applied, "
-                    "updating recorded checksum and continuing",
-                    filename, version,
-                    applied[version][:16], checksum[:16],
+                raise MigrationError(
+                    f"Migration {filename} (version {version}) checksum "
+                    f"mismatch: recorded={applied[version][:16]}… "
+                    f"actual={checksum[:16]}… — migration already applied but "
+                    f"file on disk has changed.  If this is intentional, run "
+                    f"sync_migration_checksums() after deployment."
                 )
-                # Update the recorded checksum so we don't warn on every
-                # startup and so sync_migration_checksums() stays in sync.
-                try:
-                    conn.execute(
-                        "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
-                        (checksum, version),
-                    )
-                    conn.commit()
-                except Exception as e:
-                    log.warning(
-                        "Could not update checksum for migration %s: %s",
-                        filename, e,
-                    )
-                continue
             _append_migration_log(
                 f"{datetime.now(timezone.utc).isoformat()} "
                 f"version={version} file={filename} checksum={checksum} "
