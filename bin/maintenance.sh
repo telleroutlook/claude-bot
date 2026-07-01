@@ -75,13 +75,16 @@ cmd_start() {
     local reason="${REASON:-manual}"
     local duration="${DURATION:-}"
 
+    # Escape single quotes for safe SQL interpolation (standard SQL escaping).
+    local reason_safe="${reason//\'/\'\'}"
+
     mkdir -p "$(dirname "$FLAG_FILE")"
 
     # Record in DB
     if command -v sqlite3 >/dev/null 2>&1 && [ -f "$DB_PATH" ]; then
         sqlite3 "$DB_PATH" \
             "INSERT INTO maintenance_windows (reason, started_by, status)
-             VALUES ('$reason', 'cli', 'active');" 2>/dev/null || true
+             VALUES ('${reason_safe}', 'cli', 'active');" 2>/dev/null || true
     fi
 
     # Create flag file
@@ -116,11 +119,12 @@ cmd_stop() {
     local start_info
     start_info=$(cat "$FLAG_FILE" 2>/dev/null || echo "")
 
-    # Mark DB record as ended
+    # Mark the most recent active DB record as ended
     if command -v sqlite3 >/dev/null 2>&1 && [ -f "$DB_PATH" ]; then
         sqlite3 "$DB_PATH" \
             "UPDATE maintenance_windows SET status='ended', ended_at=CURRENT_TIMESTAMP
-             WHERE status='active';" 2>/dev/null || true
+             WHERE status='active'
+             ORDER BY id DESC LIMIT 1;" 2>/dev/null || true
     fi
 
     # Remove flag file
