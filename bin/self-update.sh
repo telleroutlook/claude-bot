@@ -78,6 +78,18 @@ WORKER_SERVICES=(claude-worker@1)
 # task and the bot's own improvements always precede new work.
 UPDATE_PENDING_FLAG="${SELF_UPDATE_UPDATE_PENDING_FLAG:-$LOG_DIR/self-update.pending}"
 
+# Post-deploy smoke canary (issue #241, mechanism M1). After services come back
+# active, a bounded side-effect-free canary imports every deployed module and
+# exercises the critical code paths (patrol layer-1 dedup, provider state). It
+# catches behavioral regressions py_compile cannot — e.g. a missing `timedelta`
+# import silently swallowed by a broad except. On failure the deploy rolls back.
+SMOKE_BIN="${SELF_UPDATE_SMOKE_BIN:-$DEPLOY_DIR/bin/smoke.py}"
+SMOKE_TIMEOUT="${SELF_UPDATE_SMOKE_TIMEOUT:-60}"
+# Optional: run the canary as a different user (e.g. "claudebot") to catch
+# permission / config-location bugs like the gh CLI config issue (#241 pattern
+# 4). Empty = run as the current user (the default in tests and dev).
+SMOKE_RUN_AS="${SELF_UPDATE_SMOKE_RUN_AS:-}"
+
 DRY_RUN="${DRY_RUN:-0}"
 
 # ---------------------------------------------------------------------------
@@ -602,6 +614,35 @@ verify_services() {
     return "$failed"
 }
 
+run_smoke_test() {
+    # Post-deploy behavioral canary (issue #241, mechanism M1). py_compile only
+    # checks syntax; it cannot catch a deployed module that imports fine but
+    # misbehaves at runtime (e.g. a missing `timedelta` import silently swallowed
+    # by a broad `except Exception`, which once produced 5 duplicate issues).
+    # This runs a bounded, side-effect-free canary that imports every deployed
+    # module and exercises the patrol layer-1 dedup + provider-state paths.
+    # Returns 0 on pass, 1 on fail. The caller rolls back on failure.
+    #
+    # All knobs are env-overridable so tests can point SMOKE_BIN at a stub.
+    local smoke="$SMOKE_BIN"
+    if [ ! -f "$smoke" ]; then
+        log "SMOKE SKIP: no canary at $smoke (issue #241 smoke not deployed yet)"
+        return 0
+    fi
+    local cmd
+    cmd=(python3 "$smoke" --deploy-dir "$DEPLOY_DIR" --timeout "$SMOKE_TIMEOUT")
+    if [ -n "$SMOKE_RUN_AS" ]; then
+        cmd=(sudo -u "$SMOKE_RUN_AS" python3 "$smoke" --deploy-dir "$DEPLOY_DIR" --timeout "$SMOKE_TIMEOUT")
+    fi
+    log "SMOKE: running post-deploy canary"
+    if DB_PATH="$DB_PATH" "${cmd[@]}" >>"$LOG_FILE" 2>&1; then
+        log "SMOKE: PASS"
+        return 0
+    fi
+    log "SMOKE: FAIL — post-deploy canary caught a behavioral regression"
+    return 1
+}
+
 file_failure_issue() {
     # File a claude-hard+bug issue for a failed self-update, deduped per remote
     # HEAD so we file at most one issue per bad commit.
@@ -755,7 +796,7 @@ main() {
 
     # --- Step 4: deploy -----------------------------------------------------
     if [ "$DRY_RUN" = "1" ]; then
-        log "DRY_RUN: would drain running jobs, snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, sync migration checksums, then restart: ${RESTART_SERVICES[*]}"
+        log "DRY_RUN: would drain running jobs, snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, sync migration checksums, restart: ${RESTART_SERVICES[*]}, then run post-deploy smoke canary"
         log "=== self-update DRY_RUN end (no changes made) ==="
         return 0
     fi
@@ -832,6 +873,20 @@ main() {
         restore_snapshot || true
         systemctl restart "${RESTART_SERVICES[@]}" 2>>"$LOG_FILE" || true
         file_failure_issue "one or more services failed to come back active after restart" "$remote_head"
+        return 1
+    fi
+
+    # 4i. Post-deploy smoke canary (issue #241, mechanism M1). Services being
+    #     active only proves they started — not that the deployed code works.
+    #     This bounded, side-effect-free canary exercises the critical code
+    #     paths (imports, patrol layer-1 dedup, provider state) and catches the
+    #     behavioral regressions py_compile cannot — e.g. a missing import
+    #     silently swallowed by a broad except. On failure we roll back.
+    if ! run_smoke_test; then
+        log "DEPLOY FAIL: post-deploy smoke test failed — rolling back and restarting"
+        restore_snapshot || true
+        systemctl restart "${RESTART_SERVICES[@]}" 2>>"$LOG_FILE" || true
+        file_failure_issue "post-deploy smoke test failed (behavioral regression caught at deploy time — issue #241)" "$remote_head"
         return 1
     fi
 
