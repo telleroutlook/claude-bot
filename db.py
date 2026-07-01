@@ -1120,7 +1120,8 @@ def _check_capabilities(runner) -> list:
 
 
 def _check_config(repos_config_path, require_paths_exist: bool) -> list:
-    """3. repos.yml parses; every enabled+full repo has an existing bare_repo_path."""
+    """3. repos.yml parses; every enabled repo has a 'repo' key and every
+    enabled+full repo has an existing bare_repo_path."""
     out: list = []
     p = Path(repos_config_path)
     if not p.exists():
@@ -1139,8 +1140,19 @@ def _check_config(repos_config_path, require_paths_exist: bool) -> list:
         out.append("config: %s has no 'repositories' list" % repos_config_path)
         return out
     for r in repos:
-        if not isinstance(r, dict) or not r.get("enabled", True):
+        if not isinstance(r, dict):
             continue
+        if not r.get("enabled", True):
+            continue
+        # Every enabled repo (any mode) must have a 'repo' field —
+        # scheduler/patrol access repo_cfg["repo"] for all enabled entries.
+        if not r.get("repo"):
+            rid = r.get("id") or "?"
+            out.append(
+                "config: enabled repo '%s' has no 'repo' field"
+                % rid
+            )
+        # Mode-specific checks only for full-mode repos.
         if r.get("mode", "full") != "full":
             continue
         rid = r.get("id") or r.get("repo") or "?"

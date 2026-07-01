@@ -23,3 +23,6 @@ jobs:
       - name: Shell script syntax
         run: |
           find bin/ -name "*.sh" | xargs -I{} bash -n {} && echo "All .sh files OK"
+      - name: Validate repos.yml (preflight config guard)
+        run: |
+          PREFLIGHT_CONFIG_ONLY=1 bash bin/preflight.sh
