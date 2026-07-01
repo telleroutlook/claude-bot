@@ -34,6 +34,8 @@ from model_registry import (
     DEFAULT_AI_MODEL,
     ORG_COHERENCE_MODEL_ALIAS,
     CROSS_REPO_DEPS_MODEL_ALIAS,
+    ORG_COHERENCE_EFFECTIVE_MODEL,
+    CROSS_REPO_DEPS_EFFECTIVE_MODEL,
 )
 
 logging.basicConfig(
@@ -83,9 +85,9 @@ PATROL_REPO_PENDING_BLOCK_THRESHOLD = int(os.environ.get("PATROL_REPO_PENDING_BL
 ORG_COHERENCE_STATE_KEY = "org_coherence"
 ORG_COHERENCE_COOLDOWN_HOURS = int(os.environ.get("ORG_COHERENCE_COOLDOWN_HOURS", "1"))
 ORG_COHERENCE_MAX_ISSUES = int(os.environ.get("ORG_COHERENCE_MAX_ISSUES", "3"))
-# Opus — sonnet misses subtle cross-repo gaps. This is the model string sent to
-# the provider API (matches model_registry.MODEL_CONFIGS["hard"]).
-ORG_COHERENCE_MODEL = ORG_COHERENCE_MODEL_ALIAS
+# Opus — sonnet misses subtle cross-repo gaps. This is the effective GLM model
+# string sent to the provider API (matches model_registry.MODEL_CONFIGS["hard"]).
+ORG_COHERENCE_MODEL = ORG_COHERENCE_EFFECTIVE_MODEL
 ORG_COHERENCE_ORG = os.environ.get("ORG_COHERENCE_ORG", "WasmAgent")
 
 # ---------------------------------------------------------------------------
@@ -99,7 +101,7 @@ ORG_COHERENCE_ORG = os.environ.get("ORG_COHERENCE_ORG", "WasmAgent")
 CROSS_REPO_DEPS_STATE_KEY = "cross_repo_deps"
 CROSS_REPO_DEPS_COOLDOWN_HOURS = int(os.environ.get("CROSS_REPO_DEPS_COOLDOWN_HOURS", "4"))
 CROSS_REPO_DEPS_MAX_ISSUES = int(os.environ.get("CROSS_REPO_DEPS_MAX_ISSUES", "3"))
-CROSS_REPO_DEPS_MODEL = CROSS_REPO_DEPS_MODEL_ALIAS
+CROSS_REPO_DEPS_MODEL = CROSS_REPO_DEPS_EFFECTIVE_MODEL
 # Max open issues to fetch per repo when scanning for cross-repo dependencies.
 CROSS_REPO_DEPS_ISSUE_LIMIT = int(os.environ.get("CROSS_REPO_DEPS_ISSUE_LIMIT", "20"))
 
@@ -377,7 +379,7 @@ def _sanitize_for_prompt(text: str, max_len: int = 500) -> str:
 def call_ai(prompt: str, max_tokens: int = 2048, model: str = DEFAULT_AI_MODEL) -> str | None:
     """Call the provider. ``model`` defaults to DEFAULT_AI_MODEL (per-repo patrols).
 
-    Pass ``model=ORG_COHERENCE_MODEL`` (opus) for the cross-repo coherence
+    Pass ``model=ORG_COHERENCE_MODEL`` (glm-5.2) for the cross-repo coherence
     patrol — it needs the higher-capability model to reason across repos.
     """
     if not ANTHROPIC_AUTH_TOKEN:

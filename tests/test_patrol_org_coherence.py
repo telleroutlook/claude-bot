@@ -424,7 +424,7 @@ class TestUsesOpusModel(unittest.TestCase):
     def setUp(self):
         _reset_state()
 
-    def test_call_ai_invoked_with_opus(self):
+    def test_call_ai_invoked_with_glm_model(self):
         fake = FakeGh()
         seen = {}
 
@@ -435,7 +435,7 @@ class TestUsesOpusModel(unittest.TestCase):
 
         _run_org_coherence(fake, ai=ai)
         self.assertEqual(seen["model"], patrol.ORG_COHERENCE_MODEL)
-        self.assertEqual(seen["model"], "opus")
+        self.assertEqual(seen["model"], "glm-5.2")
 
 
 # ---------------------------------------------------------------------------
