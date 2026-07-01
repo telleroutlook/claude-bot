@@ -42,6 +42,7 @@ from db import (
     write_status,
     get_executable_repos as _get_executable_repos,
     assert_preflight_ok as _assert_preflight_ok,
+    record_repair as _record_repair,
 )
 from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
@@ -735,6 +736,10 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     try:
         if job["worktree_path"] and Path(job["worktree_path"]).exists():
             recover_worktree(worktree_path, branch, base_branch)
+            _record_repair(conn, job_id=job_id, repo=repo,
+                           issue_number=issue_number,
+                           repair_type="worktree_recovery",
+                           detail="re-used existing worktree on retry")
         else:
             if Path(worktree_path).exists():
                 remove_worktree(worktree_path, bare_repo_path)
