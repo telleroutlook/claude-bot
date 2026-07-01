@@ -491,6 +491,96 @@ def open_db() -> sqlite3.Connection:
     return conn
 
 
+def compute_autonomy(conn: sqlite3.Connection) -> dict:
+    """Compute the autonomy score (issue #98).
+
+    Per docs/philosophy.md the system's true metric is *how rarely a human
+    must intervene* — not how many issues it resolves. This function
+    quantifies that principle by classifying every terminal job outcome as
+    either an autonomous success or a human intervention:
+
+      * autonomous_success — reached ``merged`` (implemented, tested, reviewed
+        and merged with no human in the loop); or
+      * human_intervention — the bot could not finish on its own:
+          - ``max_retry_exceeded`` (gave up after retries — a human must
+            debug), or
+          - ``discuss_only_mode`` (blocked waiting for a human discussion).
+
+    Outcomes that are the bot's OWN judgment calls — ``permanently_excluded``
+    and ``repo_not_registered`` — are neither a success nor an intervention,
+    so they are excluded from the denominator: counting them would penalise
+    the bot for making exactly the autonomous decisions we want.
+
+    Returns a dict with the 0-100 ``score`` (``None`` when there are no
+    outcomes yet) plus its components, for all-time and for today. The same
+    classification logic is used as ``write_status``'s ``failed`` counter so
+    the two stay consistent.
+    """
+    EXCLUDED_STAGES = (
+        "'permanently_excluded', 'discuss_only_mode', 'repo_not_registered'"
+    )
+    row = conn.execute(f"""
+        SELECT
+            (SELECT COUNT(*) FROM jobs WHERE state='merged') AS merged,
+            (SELECT COUNT(*) FROM jobs
+             WHERE state='max_retry_exceeded'
+               AND stage NOT IN ({EXCLUDED_STAGES})
+            ) AS gave_up,
+            (SELECT COUNT(*) FROM jobs WHERE stage='discuss_only_mode') AS discuss,
+            (SELECT COUNT(*) FROM jobs
+             WHERE state='merged' AND DATE(finished_at)=DATE('now')
+            ) AS merged_today,
+            (SELECT COUNT(*) FROM jobs
+             WHERE state='max_retry_exceeded'
+               AND stage NOT IN ({EXCLUDED_STAGES})
+               AND DATE(updated_at)=DATE('now')
+            ) AS gave_up_today,
+            (SELECT COUNT(*) FROM jobs
+             WHERE stage='discuss_only_mode'
+               AND DATE(updated_at)=DATE('now')
+            ) AS discuss_today
+    """).fetchone()
+
+    def _score(merged: int, gave_up: int, discuss: int):
+        interventions = gave_up + discuss
+        outcomes = merged + interventions
+        if outcomes == 0:
+            return None, interventions
+        return round(merged * 100.0 / outcomes, 1), interventions
+
+    score, interventions = _score(row["merged"], row["gave_up"], row["discuss"])
+    score_today, interventions_today = _score(
+        row["merged_today"], row["gave_up_today"], row["discuss_today"]
+    )
+
+    # Secondary signal: self-fix issues the bot filed AND resolved on its own
+    # (watchdog self-fix loop, issue #7) — pure autonomous recovery. Guarded
+    # so a legacy/minimal DB without the table still yields a score.
+    try:
+        self_fixes_resolved = conn.execute(
+            "SELECT COUNT(*) FROM watchdog_self_fix_issues WHERE resolved_at IS NOT NULL"
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        self_fixes_resolved = 0
+
+    return {
+        "score": score,
+        "score_today": score_today,
+        "autonomous_successes": row["merged"],
+        "human_interventions": interventions,
+        "human_interventions_today": interventions_today,
+        "intervention_breakdown": {
+            "gave_up_after_retries": row["gave_up"],
+            "discuss_only_mode": row["discuss"],
+        },
+        "self_fixes_resolved": self_fixes_resolved,
+        "definition": (
+            "share of resolved issues completed end-to-end with no human "
+            "intervention = merged / (merged + gave_up + discuss_only_mode)"
+        ),
+    }
+
+
 def write_status(conn: sqlite3.Connection):
     """Write a machine-readable status file for external monitoring."""
     try:
@@ -619,6 +709,8 @@ def write_status(conn: sqlite3.Connection):
               AND state NOT IN ('pending','rate_limit_paused','quota_exhausted','provider_blocked')
         """).fetchone()[0]
         status["daily_hard_tokens_used"] = daily_hard_tokens
+        # Autonomy score dashboard (issue #98)
+        status["autonomy"] = compute_autonomy(conn)
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
             json.dump(status, f, indent=2)
         # Fire Feishu alert if review parse failures exceed threshold (issue #34)
