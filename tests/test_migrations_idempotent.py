@@ -4,9 +4,9 @@ Tests for migration idempotency (Issue #107).
 
 Verifies that:
 1. run_migrations() is a no-op when called against an up-to-date DB.
-2. ALTER TABLE ADD COLUMN for an already-existing column is silently skipped
-   (idempotent), not treated as a failure.
-3. Other OperationalErrors (not "duplicate column") still cause migration failure.
+2. A migration whose full effect already exists can be adopted for legacy DBs.
+3. Partially-applied ADD COLUMN migrations still fail and roll back.
+4. Other OperationalErrors still cause migration failure.
 """
 
 import hashlib
@@ -92,41 +92,40 @@ class TestMigrationsIdempotent(unittest.TestCase):
 
             conn.close()
 
-    def test_duplicate_column_skipped_in_partial_state(self):
-        """When some columns of a migration exist and some don't, the migration
-        succeeds: existing columns are skipped, missing ones are added."""
+    def test_partial_add_column_migration_fails_and_rolls_back(self):
+        """Partially-applied ADD COLUMN migrations are not silently completed."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test.db")
             conn = sqlite3.connect(db_path)
             conn.row_factory = sqlite3.Row
 
-            # Run all migrations to get full schema
-            run_migrations(conn, MIGRATIONS_DIR)
-
-            # Manually add an extra column (simulating migration 006's first column)
-            conn.execute("ALTER TABLE jobs ADD COLUMN extra_col_a TEXT DEFAULT 'x'")
+            conn.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, existing_col TEXT)")
             conn.commit()
 
-            # Delete the schema_migrations record for version 5 so we can
-            # re-test. But we can't re-run 5 because its column already exists.
-            # Instead, let's directly test the duplicate-column handling.
-            conn.execute("DELETE FROM schema_migrations WHERE version = 5")
-            conn.commit()
-
-            # Re-run — version 5's column (consecutive_empty_diff_count) already
-            # exists, so _effect_already_present returns True → ADOPTED.
-            run_migrations(conn, MIGRATIONS_DIR)
-            self.assertIn(
-                5,
-                [r[0] for r in conn.execute(
-                    "SELECT version FROM schema_migrations"
-                ).fetchall()],
+            custom_dir = Path(tmpdir) / "migrations"
+            custom_dir.mkdir()
+            (custom_dir / "900_partial_add_column.sql").write_text(
+                "ALTER TABLE jobs ADD COLUMN existing_col TEXT;\n"
+                "ALTER TABLE jobs ADD COLUMN missing_col TEXT;\n",
+                encoding="utf-8",
             )
+
+            with self.assertRaises(MigrationError) as ctx:
+                run_migrations(conn, custom_dir)
+            self.assertIn("duplicate column", str(ctx.exception).lower())
+
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()]
+            self.assertNotIn("missing_col", cols)
+            applied = [
+                r["version"] for r in conn.execute(
+                    "SELECT version FROM schema_migrations"
+                ).fetchall()
+            ]
+            self.assertNotIn(900, applied)
             conn.close()
 
-    def test_duplicate_column_in_new_migration(self):
-        """A new migration file with ALTER TABLE ADD COLUMN for an existing column
-        is silently applied (duplicate column skipped)."""
+    def test_existing_full_effect_is_adopted_for_legacy_db(self):
+        """A missing migration record is adopted only when every ADD COLUMN exists."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test.db")
             conn = sqlite3.connect(db_path)
@@ -138,14 +137,16 @@ class TestMigrationsIdempotent(unittest.TestCase):
             # Create a new migration that tries to add a column that already exists
             custom_dir = Path(tmpdir) / "migrations"
             custom_dir.mkdir()
-            (custom_dir / "900_redundant_column.sql").write_text(
+            (custom_dir / "900_redundant_columns.sql").write_text(
                 "ALTER TABLE jobs ADD COLUMN crash_loop_count INTEGER NOT NULL DEFAULT 0;\n"
+                "ALTER TABLE jobs ADD COLUMN last_crash_at TEXT;\n",
+                encoding="utf-8",
             )
 
-            # Should not raise — the column already exists but is silently skipped
+            # Should not raise: every ADD COLUMN effect is already present, so
+            # this is recorded as legacy adoption instead of re-executed.
             run_migrations(conn, custom_dir)
 
-            # Migration 900 should be recorded as applied
             applied = conn.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()

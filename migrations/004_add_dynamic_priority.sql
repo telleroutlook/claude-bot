@@ -8,10 +8,7 @@
 --
 -- NULL → fall back to the static `priority` (backward-compatible).
 -- An index is added for the claim query's ORDER BY.
---
--- Idempotent: db.run_migrations() catches "duplicate column name" errors from
--- ALTER TABLE ADD COLUMN, treating them as no-ops. The CREATE INDEX uses
--- IF NOT EXISTS.
+-- The index uses IF NOT EXISTS so it is safe to create if already present.
 
 BEGIN;
 
