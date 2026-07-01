@@ -22,6 +22,9 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
+FALLBACK_CODEX_NORMAL_MODEL = os.environ.get("FALLBACK_CODEX_NORMAL_MODEL", "gpt-5.5")
+FALLBACK_CODEX_DOCS_MODEL = os.environ.get("FALLBACK_CODEX_DOCS_MODEL", "gpt-5.4-mini")
+
 # ---------------------------------------------------------------------------
 # Optional notification integration
 # ---------------------------------------------------------------------------
@@ -64,7 +67,7 @@ from git_ops import (
     branch_has_commits_ahead,
 )
 from claude_ops import (
-    run_claude, run_ai_review, run_local_tests, truncate_log,
+    run_claude as _run_claude, run_ai_review, run_local_tests, truncate_log,
     diagnose_failure, post_failure_comment, effort_for_job,
     JOB_HARD_TIMEOUT_SECS,
 )
@@ -227,6 +230,80 @@ log = logging.getLogger("worker")
 
 
 # ---------------------------------------------------------------------------
+# Codex fallback
+# ---------------------------------------------------------------------------
+
+def provider_account_is_rate_limited() -> bool:
+    provider = os.environ.get("PROVIDER", "zai-glm")
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        row = conn.execute(
+            "SELECT status, paused_until FROM provider_account_state WHERE provider=?",
+            (provider,),
+        ).fetchone()
+        conn.close()
+    except Exception as e:
+        log.warning("Could not check provider account state for Codex fallback: %s", e)
+        return False
+    if not row or row[0] not in ("rate_limited", "quota_exhausted"):
+        return False
+    if row[1]:
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        return row[1] > now_str
+    return True
+
+
+def run_codex_exec(prompt, worktree_path, model):
+    result = subprocess.run(
+        [
+            "codex", "exec",
+            "--model", model,
+            "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox",
+            prompt,
+        ],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    return result.stdout + result.stderr, result.returncode, 0, 0
+
+
+def run_claude(
+    prompt: str,
+    worktree_path: str,
+    model_alias: str,
+    effort: str,
+    agent: str,
+    max_turns: int,
+    repo_cfg: dict,
+    job: sqlite3.Row,
+    enable_ultracode: bool = False,
+    timeout_secs: int = 2700,
+    provider: str | None = None,
+) -> tuple[bool, str, int, int]:
+    if os.environ.get("FALLBACK_PROVIDER") == "codex" and provider_account_is_rate_limited():
+        model_tier = job["model_tier"] if "model_tier" in job.keys() else "normal"
+        model = FALLBACK_CODEX_DOCS_MODEL if model_tier == "docs" else FALLBACK_CODEX_NORMAL_MODEL
+        log.info("Primary provider rate-limited; running Codex fallback model=%s", model)
+        output, returncode, tok_in, tok_out = run_codex_exec(prompt, worktree_path, model)
+        return returncode == 0, output, tok_in, tok_out
+    return _run_claude(
+        prompt=prompt,
+        worktree_path=worktree_path,
+        model_alias=model_alias,
+        effort=effort,
+        agent=agent,
+        max_turns=max_turns,
+        repo_cfg=repo_cfg,
+        job=job,
+        enable_ultracode=enable_ultracode,
+        timeout_secs=timeout_secs,
+    )
+
+
+# ---------------------------------------------------------------------------
 # repos.yml helpers
 # ---------------------------------------------------------------------------
 
@@ -317,7 +394,8 @@ def daily_hard_tokens_used(conn: sqlite3.Connection) -> int:
 def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                            model_alias, effort, review_tier, repo_cfg, job,
                            worktree_path, pr_number, head_sha, pr_url,
-                           automerge, review_retries, max_review, bare_repo_path):
+                           automerge, review_retries, max_review, bare_repo_path,
+                           provider: str = "zai-glm"):
     total_tok_in = 0
     total_tok_out = 0
     review_passed = False  # Track whether we ever received an approved review
@@ -346,6 +424,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             # Check if reviewer was rate-limited (issue #44) — handle provider error
             if was_rate_limited:
                 log.warning("Reviewer API rate-limited — pausing job %d", job_id)
+                # The direct reviewer API is GLM-only, independent of the implementer provider.
                 handle_provider_error(
                     conn, job_id, "zai-glm",
                     job.get("model_tier", "normal"),
@@ -406,10 +485,11 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             f"Address the findings without weakening tests or expanding scope.\nDo not run git or gh.\n"
         )
         _review_fix_ok, _review_fix_out, _, _ = run_claude(prompt=fix_prompt, worktree_path=worktree_path, model_alias=model_alias,
-                   effort=effort, agent="implementer", max_turns=20, repo_cfg=repo_cfg, job=job)
+                   effort=effort, agent="implementer", max_turns=20, repo_cfg=repo_cfg, job=job,
+                   provider=provider)
         if not _review_fix_ok and any(x in _review_fix_out for x in ["rate limit", "429", "quota"]):
             log.warning("Review fix hit rate limit — pausing job %d (issue #44)", job_id)
-            handle_provider_error(conn, job_id, "zai-glm",
+            handle_provider_error(conn, job_id, provider,
                                   job.get("model_tier", "normal"), _review_fix_out)
             return
         git(["add", "-A"], cwd=worktree_path)
@@ -482,7 +562,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             (total_tok_in, total_tok_out, job_id),
         )
     conn.commit()
-    record_provider_success(conn, "zai-glm")
+    record_provider_success(conn, provider)
     record_repo_success(conn, repo)
     log.info("Job %d merged: %s#%d", job_id, repo, issue_number)
 
@@ -622,7 +702,7 @@ PRE_IMPLEMENTATION_JUDGMENT_PREAMBLE = (
 # Main job execution
 # ---------------------------------------------------------------------------
 
-def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
+def execute_job(conn: sqlite3.Connection, job: sqlite3.Row, provider: str | None = None):
     job_id = job["id"]
     repo = job["repo"]
     issue_number = job["issue_number"]
@@ -634,6 +714,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
     base_branch = job["base_branch"]
     labels = set(json.loads(job["labels_json"] or "[]"))
     retry_count = job["retry_count"]
+    provider = provider or (job["provider"] if "provider" in job.keys() else "zai-glm")
 
     job_start_time = time.time()
 
@@ -655,7 +736,8 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
 
     # Log job context
     log_section("JOB CONTEXT")
-    log.info("repo=%s issue=#%d retry=%d model_tier=%s", repo, issue_number, retry_count, model_tier)
+    log.info("repo=%s issue=#%d retry=%d model_tier=%s provider=%s",
+             repo, issue_number, retry_count, model_tier, provider)
     log.info("title=%r", title)
     log.info("branch=%s worktree=%s", branch, worktree_path)
     log.debug("body=\n%s", body[:2000])
@@ -730,7 +812,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                               model_alias, effort, review_tier, repo_cfg, job,
                               worktree_path, pr_number, head_sha, pr_url, automerge,
-                              review_retries, max_review, bare_repo_path)
+                              review_retries, max_review, bare_repo_path, provider=provider)
         return
 
     # --- Step 1: prepare worktree ---
@@ -862,6 +944,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             job=job,
             enable_ultracode=enable_ultracode,
             timeout_secs=max(300, JOB_HARD_TIMEOUT_SECS - int(time.time() - job_start_time)),
+            provider=provider,
         )
         total_tok_in += tok_in
         total_tok_out += tok_out
@@ -871,7 +954,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             if any(x in output for x in ["rate limit", "429", "quota", "1302", "1305", "1308",
                                            "1309", "1310", "1311", "1313"]):
                 wip_checkpoint(worktree_path, issue_number)
-                handle_provider_error(conn, job_id, "zai-glm", model_tier, output)
+                handle_provider_error(conn, job_id, provider, model_tier, output)
                 return
             log.warning("Claude implementation failed, will retry CI loop")
 
@@ -927,12 +1010,13 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             repo_cfg=repo_cfg,
             job=job,
             timeout_secs=max(300, JOB_HARD_TIMEOUT_SECS - int(time.time() - job_start_time)),
+            provider=provider,
         )
         total_tok_in += tok_in
         total_tok_out += tok_out
         if not fix_success and any(x in fix_output for x in ["rate limit", "429", "quota"]):
             wip_checkpoint(worktree_path, issue_number)
-            handle_provider_error(conn, job_id, "zai-glm", model_tier, fix_output)
+            handle_provider_error(conn, job_id, provider, model_tier, fix_output)
             return
 
         # Stuck-loop detection: if Claude keeps returning identical output, bail
@@ -997,6 +1081,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
                 max_turns=3,
                 repo_cfg=repo_cfg,
                 job=job,
+                provider=provider,
             )
             if "RESOLVED" in (judgment_out or "").upper():
                 comment = (
@@ -1125,13 +1210,14 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             repo_cfg=repo_cfg,
             job=job,
             timeout_secs=max(300, JOB_HARD_TIMEOUT_SECS - int(time.time() - job_start_time)),
+            provider=provider,
         )
         total_tok_in += tok_in
         total_tok_out += tok_out
         if not _ci_fix_unused and any(x in _ci_fix_out for x in ["rate limit", "429", "quota"]):
             log.warning("Remote CI fix hit rate limit — pausing job %d (issue #44)", job_id)
             wip_checkpoint(worktree_path, issue_number)
-            handle_provider_error(conn, job_id, "zai-glm", model_tier, _ci_fix_out)
+            handle_provider_error(conn, job_id, provider, model_tier, _ci_fix_out)
             return
         try:
             ok = commit_and_push(worktree_path, f"{title} (ci-fix-{remote_ci_retries})", issue_number, branch, base_branch)
@@ -1178,7 +1264,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
                           model_alias, effort, review_tier, repo_cfg, job,
                           worktree_path, pr_number, head_sha, pr_url, automerge,
                           review_retries=0, max_review=job["max_review_retries"],
-                          bare_repo_path=bare_repo_path)
+                          bare_repo_path=bare_repo_path, provider=provider)
 
 
 # ---------------------------------------------------------------------------
@@ -1525,8 +1611,11 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
             return None
 
         if not provider_gate_allows_claim(conn, provider, row["model_tier"]):
-            log.debug("Provider gate blocked claim for model_tier=%s", row["model_tier"])
-            return None
+            if os.environ.get("FALLBACK_PROVIDER") == "codex" and provider_account_is_rate_limited():
+                log.info("Provider gate blocked by rate limit; claiming job for Codex fallback")
+            else:
+                log.debug("Provider gate blocked claim for model_tier=%s", row["model_tier"])
+                return None
 
         # Simple concurrency gate
         running_count = conn.execute(
