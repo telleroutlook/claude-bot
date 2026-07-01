@@ -1008,6 +1008,120 @@ else
     bad "sync_migration_checksums checksum mismatch: expected $expected_checksum got $actual_checksum"
 fi
 
+# ── Tests for issue #241: post-deploy smoke canary (mechanism M1) ──────────
+#
+# After services come back active, self-update runs a bounded behavioral canary
+# (bin/smoke.py) that imports every deployed module and exercises the patrol
+# layer-1 dedup path. It catches regressions py_compile cannot — e.g. a missing
+# `timedelta` import silently swallowed by a broad except. On canary failure the
+# deploy must roll back. These tests drive run_smoke_test() directly with a
+# stubbed SMOKE_BIN so no real deploy is needed.
+
+echo ""
+echo "── issue #241: post-deploy smoke canary ──"
+
+# Helper: run run_smoke_test against $tmp with SMOKE_BIN=$2. Echoes the
+# function's exit status (0 pass / 1 fail).
+run_smoke_status() {
+    local tmp="$1"
+    local smoke_stub="$2"
+    (
+        set -euo pipefail
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        export SELF_UPDATE_DEPLOY_DIR="$tmp/deploy"
+        export SELF_UPDATE_SMOKE_BIN="$smoke_stub"
+        unset SELF_UPDATE_SMOKE_RUN_AS
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        if run_smoke_test; then exit 0; else exit 1; fi
+    )
+}
+
+# 43. A passing canary → run_smoke_test returns 0.
+T="$(setup)"; mkdir -p "$T/deploy"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$T/smoke-ok.sh"; chmod +x "$T/smoke-ok.sh"
+if [ "$(run_smoke_status "$T" "$T/smoke-ok.sh")" = "0" ]; then
+    ok "passing canary → run_smoke_test returns 0"
+else
+    bad "passing canary should return 0"
+fi
+
+# 44. A FAILING canary → run_smoke_test returns 1 (so main() rolls back).
+T="$(setup)"; mkdir -p "$T/deploy"
+printf '#!/usr/bin/env bash\necho broken >&2\nexit 1\n' > "$T/smoke-fail.sh"; chmod +x "$T/smoke-fail.sh"
+if [ "$(run_smoke_status "$T" "$T/smoke-fail.sh")" = "1" ]; then
+    ok "failing canary → run_smoke_test returns 1 (triggers roll-back)"
+else
+    bad "failing canary should return 1"
+fi
+
+# 45. No canary present → run_smoke_test skips (returns 0), does not block.
+T="$(setup)"; mkdir -p "$T/deploy"
+if [ "$(run_smoke_status "$T" "$T/deploy/bin/smoke.py")" = "0" ]; then
+    ok "missing canary binary → run_smoke_test skips (returns 0)"
+else
+    bad "missing canary binary should skip and return 0"
+fi
+
+# 46. A failing canary in main() triggers RESTORE + issue filing (full wiring).
+#     Drives the real main() past every gate by stubbing the deploy-step
+#     functions, so the only thing that can fail is the smoke canary — proving
+#     the smoke-fail branch restores and files an issue.
+T="$(setup)"
+mkdir -p "$T/src" "$T/deploy/bin"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$T/deploy/bin/smoke.py"; chmod +x "$T/deploy/bin/smoke.py"
+# A real git repo where HEAD != origin/main so main() proceeds.
+git -C "$T/src" init -q
+git -C "$T/src" commit --allow-empty -q -m "init"
+local_sha=$(git -C "$T/src" rev-parse HEAD)
+echo "file_b" > "$T/src/file_b"
+git -C "$T/src" add file_b
+git -C "$T/src" commit -q -m "commit B"
+git -C "$T/src" clone --bare . "$T/src/.origin" 2>/dev/null || true
+git -C "$T/src" remote remove origin 2>/dev/null || true
+git -C "$T/src" remote add origin "$T/src/.origin" 2>/dev/null || true
+git -C "$T/src/.origin" update-ref refs/heads/main "$local_sha"
+log_output=$(
+    (
+        set -euo pipefail
+        export DRY_RUN=0
+        export DB_PATH="$T/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$T/watchdog"
+        export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+        export SELF_UPDATE_STATE_FILE="$T/watchdog/self-update.last"
+        export SELF_UPDATE_DEPLOYED_HEAD_FILE="$T/watchdog/self-update.deployed-head"
+        export SELF_UPDATE_LOCK_FILE="$T/watchdog/self-update.lock"
+        export SELF_UPDATE_SRC_REPO="$T/src"
+        export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+        export SELF_UPDATE_ANTIFLAP_SEC=0
+        export SELF_UPDATE_SNAPSHOT_KEEP=0
+        export SELF_UPDATE_RESTART_WAIT=0
+        export SELF_UPDATE_SMOKE_BIN="$T/deploy/bin/smoke.py"
+        unset GH_TOKEN
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        # Stub the heavy deploy steps so we reach the smoke canary. We are
+        # verifying the smoke-fail wiring, not rsync/migrations/systemctl.
+        take_snapshot()        { :; }
+        deploy_code()          { :; }
+        compile_check()        { return 0; }
+        run_db_migrations()    { return 0; }
+        sync_migration_checksums() { return 0; }
+        verify_services()      { return 0; }
+        restore_snapshot()     { echo "RESTORE: rolled back"; }
+        systemctl()            { return 0; }
+        main
+    ) 2>&1 || true
+)
+if echo "$log_output" | grep -q "SMOKE: FAIL" \
+   && echo "$log_output" | grep -q "post-deploy smoke test failed" \
+   && echo "$log_output" | grep -q "RESTORE"; then
+    ok "failing canary in main() triggers SMOKE FAIL → RESTORE"
+else
+    bad "failing canary should trigger SMOKE FAIL + RESTORE in main(), got: $(echo "$log_output" | grep -i 'SMOKE\|RESTORE\|DEPLOY FAIL' || echo '(no matching log)')"
+fi
+
 echo ""
 echo "──"
 echo "results: $PASS passed, $FAIL failed"
