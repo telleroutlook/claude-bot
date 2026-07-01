@@ -11,9 +11,14 @@
 # improvements must always precede the work it is doing. So instead of
 # refusing to deploy while a job is running, this script:
 #   1. Publishes an "update pending" flag so workers defer new claims.
-#   2. Drains in-flight work: resets every 'running' job back to 'pending'
-#      (reclaimed with new code after the restart) and stops the workers so
-#      they cannot keep executing known-broken code during the deploy.
+#   2. Drains in-flight work: SIGTERM the workers so they COOPERATIVELY release
+#      their own current-job leases (the worker's existing graceful path — we
+#      never yank state out from under a live worker mid-flight), then reset
+#      only ORPHANED 'running' jobs (expired lease — no live worker) back to
+#      'pending'. Forcibly resetting a job a worker is still executing could
+#      corrupt a non-transactional/ non-reentrant task (e.g. a half-done
+#      external API call) or trigger a double execution on rerun, so active
+#      jobs are left to the worker's own handler.
 #   3. Deploys (rsync + py_compile + migrations) and restarts services.
 #
 # Deploy gate (ALL must be true, fails CLOSED on DB errors):
@@ -248,9 +253,12 @@ clear_urgent_flag() {
 # ---------------------------------------------------------------------------
 # The bot's own improvements must precede any task it runs. Once an update is
 # available we (a) publish an "update pending" flag so workers defer new
-# claims, and (b) drain in-flight work — reset every 'running' job back to
-# 'pending' (reclaimed with new code after the restart) and stop the workers
-# so they cannot keep executing the old code during the deploy.
+# claims, and (b) drain in-flight work — SIGTERM the workers so they
+# cooperatively release their own current-job leases, then reset only ORPHANED
+# 'running' jobs (expired lease — no live worker) back to 'pending'. We never
+# forcibly reset a job a worker is still executing: that could corrupt a
+# non-transactional/ non-reentrant task mid-flight or trigger a double
+# execution on rerun. Reclaimed jobs rerun with the new code after the restart.
 
 set_update_pending() {
     # Publish the flag read by worker.claim_job(). Best-effort: a flag write
@@ -263,17 +271,26 @@ clear_update_pending() {
 }
 
 reset_running_jobs_to_pending() {
-    # Reset every 'running' job back to 'pending' so a freshly-restarted worker
-    # (with new code) reclaims it. Idempotent with the worker's own SIGTERM
-    # lease-release. Returns 0 on success (or when sqlite/DB is unavailable),
-    # 1 on DB error.
+    # Safety-net reset of ORPHANED 'running' jobs back to 'pending' so a
+    # freshly-restarted worker (with new code) reclaims them. A job is
+    # considered orphaned when its lease has expired (lease_expires_at in the
+    # past, or NULL) — i.e. no live worker is processing it. Jobs with a VALID
+    # (unexpired) lease are left untouched: they belong to a worker that is
+    # still executing them, and forcibly resetting one mid-flight could corrupt
+    # a non-transactional/ non-reentrant task (e.g. a half-done external API
+    # call) or trigger a double execution on rerun. Those jobs are released
+    # cooperatively by the worker's own SIGTERM handler (see drain_running_jobs).
+    # Idempotent with the worker's own lease-release and with claim_job's
+    # expired-lease reclamation. Returns 0 on success (or when sqlite/DB is
+    # unavailable), 1 on DB error.
     if ! command -v sqlite3 >/dev/null 2>&1; then return 0; fi
     if [ ! -f "$DB_PATH" ]; then return 0; fi
     if ! sqlite3 "$DB_PATH" "
         UPDATE jobs SET state='pending', stage='self_update_drain',
             lease_owner=NULL, lease_expires_at=NULL,
             updated_at=CURRENT_TIMESTAMP
-        WHERE state='running';
+        WHERE state='running'
+          AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'));
     " 2>>"$LOG_FILE"; then
         return 1
     fi
@@ -281,9 +298,16 @@ reset_running_jobs_to_pending() {
 }
 
 drain_running_jobs() {
-    # Self-update takes priority over running tasks (issue #189). Reset any
-    # 'running' job to 'pending' (reclaimed after the restart) and signal
-    # workers to stop so they cannot keep executing old code during the deploy.
+    # Self-update takes priority over running tasks (issue #189). We do NOT
+    # forcibly reset every 'running' job — that would yank state out from under
+    # a worker that may be mid-flight in a non-transactional/ non-reentrant
+    # operation (external API call, partial DB update), risking silent
+    # corruption or a double execution on rerun. Instead:
+    #   1. SIGTERM the workers so each one COOPERATIVELY releases its own
+    #      current-job lease via the worker's existing graceful handler (which
+    #      knows it is safe to mark its own job reclaimable).
+    #   2. Reset only ORPHANED 'running' jobs (expired lease — no live worker
+    #      to release them) back to 'pending' as a safety net.
     # systemctl is best-effort (absent in tests); the worker unit's
     # TimeoutStopSec guarantees the old worker is replaced even if it ignores
     # SIGTERM.
@@ -294,12 +318,11 @@ drain_running_jobs() {
         n=0
     fi
     if [ "$n" -gt 0 ]; then
-        log "DRAIN: $n running job(s) — resetting to pending before deploy"
+        log "DRAIN: $n running job(s) — signalling workers to stop cooperatively"
     fi
-    reset_running_jobs_to_pending || log "DRAIN: could not reset running jobs (continuing)"
-    if [ "$n" -gt 0 ]; then
-        log "DRAIN: running job(s) reset to pending — will be reclaimed after restart"
-    fi
+    # 1. Ask the workers to wind down so they release their own active leases.
+    #    This runs BEFORE the DB reset so a live worker is never caught mid-job
+    #    with its state changed underneath it.
     if command -v systemctl >/dev/null 2>&1; then
         local svc
         for svc in "${WORKER_SERVICES[@]}"; do
@@ -307,6 +330,13 @@ drain_running_jobs() {
                 log "DRAIN: sent SIGTERM to $svc"
             fi
         done
+    fi
+    # 2. Safety net: reclaim only orphaned jobs (expired lease — no live worker
+    #    is executing them). Active jobs keep their state until the worker
+    #    releases them cooperatively above; they are never forcibly reset.
+    reset_running_jobs_to_pending || log "DRAIN: could not reset orphaned jobs (continuing)"
+    if [ "$n" -gt 0 ]; then
+        log "DRAIN: orphaned running job(s) (if any) reset to pending — reclaimed after restart"
     fi
     return 0
 }
@@ -732,8 +762,9 @@ main() {
 
     # 4.0 Self-update takes priority over running tasks (issue #189): publish
     #     the pending flag (workers defer new claims) and drain in-flight work
-    #     (reset running→pending + stop workers) BEFORE touching any code, so
-    #     the bot's own improvements always precede new work.
+    #     (SIGTERM workers so they cooperatively release their own leases, then
+    #     reset only orphaned running→pending) BEFORE touching any code, so the
+    #     bot's own improvements always precede new work.
     set_update_pending
     drain_running_jobs
 

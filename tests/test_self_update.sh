@@ -633,6 +633,101 @@ else
     bad "running job should not block deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|GATE\|DRY_RUN' || echo '(no matching log)')"
 fi
 
+# ── Tests for issue #189 drain safety: don't corrupt actively-running jobs ───
+#
+# reset_running_jobs_to_pending must ONLY reclaim ORPHANED 'running' jobs
+# (expired lease — no live worker). A job a worker is still executing has a
+# valid (future) lease and must NOT be forcibly reset: doing so could corrupt a
+# non-transactional/ non-reentrant task mid-flight (e.g. a half-done external
+# API call) or cause a double execution on rerun. Such jobs are released
+# cooperatively by the worker's own SIGTERM handler instead.
+
+echo ""
+echo "── issue #189: drain does not reset actively-leased jobs ──"
+
+# Helper: build a DB whose jobs table has the lease columns used by the drain.
+setup_lease_db() {
+    local tmp
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/watchdog"
+    sqlite3 "$tmp/db.sqlite3" "
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY,
+            state TEXT,
+            priority INTEGER,
+            stage TEXT,
+            lease_owner TEXT,
+            lease_expires_at TEXT
+        );
+    "
+    echo "$tmp"
+}
+
+# Helper: run reset_running_jobs_to_pending against $1 (a temp dir).
+run_reset_running() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export DB_PATH="$tmp/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        reset_running_jobs_to_pending
+    )
+}
+
+# 31a. A 'running' job with a VALID (future) lease is NOT reset — a live worker
+#      may be mid-flight in a non-transactional operation; forcibly resetting it
+#      risks silent corruption or a double execution.
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (1,'running', datetime('now','+30 minutes'));"
+run_reset_running "$T"
+state=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=1;")
+if [ "$state" = "running" ]; then
+    ok "running job with valid lease is NOT reset (no mid-flight corruption)"
+else
+    bad "running job with valid lease should NOT be reset, got state=$state"
+fi
+
+# 31b. A 'running' job with an EXPIRED lease (orphaned — no live worker) IS
+#      reset to 'pending' so it can be reclaimed after the restart.
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (2,'running', datetime('now','-30 minutes'));"
+run_reset_running "$T"
+state=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=2;")
+if [ "$state" = "pending" ]; then
+    ok "orphaned running job (expired lease) is reset to pending"
+else
+    bad "orphaned running job should be reset to pending, got state=$state"
+fi
+
+# 31c. A 'running' job with a NULL lease is treated as orphaned and reset
+#      (consistent with claim_job's expired-lease reclamation).
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (3,'running', NULL);"
+run_reset_running "$T"
+state=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=3;")
+if [ "$state" = "pending" ]; then
+    ok "running job with NULL lease is reset to pending (orphaned)"
+else
+    bad "running job with NULL lease should be reset to pending, got state=$state"
+fi
+
+# 31d. A 'running' job with a valid lease is preserved even when an orphaned
+#      running job is reset in the same pass (only orphans are touched).
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (10,'running', datetime('now','+30 minutes'));"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (11,'running', datetime('now','-30 minutes'));"
+run_reset_running "$T"
+s_active=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=10;")
+s_orphan=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=11;")
+if [ "$s_active" = "running" ] && [ "$s_orphan" = "pending" ]; then
+    ok "mixed: active job preserved, orphaned job reset in the same pass"
+else
+    bad "mixed reset wrong: active=$s_active orphan=$s_orphan (want running/pending)"
+fi
+
 # 32. Gate passes normally → stall file cleared.
 T="$(setup)"
 run_record_skip "$T"
