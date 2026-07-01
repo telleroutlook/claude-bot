@@ -108,6 +108,34 @@ class TestCallCodex(unittest.TestCase):
         model_idx = cmd.index("--model")
         self.assertEqual(cmd[model_idx + 1], patrol.FALLBACK_CODEX_NORMAL_MODEL)
 
+    def test_prompt_via_stdin_not_cli_arg(self):
+        """call_codex() passes the prompt via stdin, not as a CLI argument."""
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.return_value = mock.Mock(
+                stdout="result",
+                stderr="",
+                returncode=0,
+            )
+            patrol.call_codex("Analyze this code")
+        cmd = mock_run.call_args[0][0]
+        # The prompt must NOT appear in the command args
+        self.assertNotIn("Analyze this code", cmd)
+        # The prompt must be passed via the input kwarg
+        kwargs = mock_run.call_args[1]
+        self.assertEqual(kwargs.get("input"), "Analyze this code")
+
+    def test_no_sandbox_bypass_flag(self):
+        """call_codex() must never use --dangerously-bypass-approvals-and-sandbox."""
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.return_value = mock.Mock(
+                stdout="result",
+                stderr="",
+                returncode=0,
+            )
+            patrol.call_codex("prompt")
+        cmd = mock_run.call_args[0][0]
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", cmd)
+
 
 class TestCallAICodexFallback(unittest.TestCase):
     """Tests for call_ai() with codex_fallback parameter."""

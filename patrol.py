@@ -392,15 +392,16 @@ def call_codex(prompt: str, max_tokens: int = 2048, model: str | None = None) ->
     Uses the ``codex exec`` subcommand (same as worker.py) with the given model.
     Returns the raw output text, or None on failure.
 
-    The prompt is sanitized and length-capped before being passed to the codex
-    subprocess, which runs with ``--dangerously-bypass-approvals-and-sandbox``.
+    The prompt is sanitized and length-capped before being fed to the codex
+    subprocess via stdin to avoid command-injection vectors from passing
+    dynamic text as a CLI argument.
     """
     # Guardrails: sanitize and validate prompt before sending to codex.
     safe_prompt = _sanitize_for_prompt(prompt, max_len=_MAX_CODEX_PROMPT_LENGTH)
     if len(safe_prompt) > _MAX_CODEX_PROMPT_LENGTH:
         log.warning("call_codex: prompt exceeds %d chars after sanitization, aborting", _MAX_CODEX_PROMPT_LENGTH)
         return None
-    log.warning("call_codex: invoking codex CLI with sandbox bypass (prompt=%d chars)", len(safe_prompt))
+    log.warning("call_codex: invoking codex CLI via stdin (prompt=%d chars)", len(safe_prompt))
     codex_model = model or FALLBACK_CODEX_NORMAL_MODEL
     try:
         result = subprocess.run(
@@ -408,9 +409,8 @@ def call_codex(prompt: str, max_tokens: int = 2048, model: str | None = None) ->
                 "codex", "exec",
                 "--model", codex_model,
                 "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-                safe_prompt,
             ],
+            input=safe_prompt,
             capture_output=True,
             text=True,
             timeout=120,
