@@ -28,6 +28,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 PROVIDER_NAME = os.environ.get("PROVIDER", "zai-glm")
+FALLBACK_PROVIDER_NAME = os.environ.get("FALLBACK_PROVIDER", "")
 
 RATE_LIMIT_CODES = {"1302", "1305", "1308", "1310", "1316", "1317", "1318", "1319", "1320", "1321"}
 BLOCKING_CODES = {"1309", "1313", "1314", "1315"}
@@ -183,6 +184,52 @@ def provider_gate_allows_claim(conn: sqlite3.Connection, provider: str, model_ti
         running_account < account["effective_concurrency"]
         and running_model < model["effective_concurrency"]
     )
+
+
+def select_provider_for_claim(conn: sqlite3.Connection, model_tier: str) -> str | None:
+    """Select a provider for claiming a job, trying the primary first then fallback.
+
+    Returns the provider name if any provider allows the claim, or None if all
+    providers are blocked / rate-limited / at capacity.
+    """
+    if provider_gate_allows_claim(conn, PROVIDER_NAME, model_tier):
+        return PROVIDER_NAME
+    if FALLBACK_PROVIDER_NAME:
+        log.info(
+            "Primary provider %s gate blocked for model_tier=%s — trying fallback %s",
+            PROVIDER_NAME, model_tier, FALLBACK_PROVIDER_NAME,
+        )
+        if provider_gate_allows_claim(conn, FALLBACK_PROVIDER_NAME, model_tier):
+            return FALLBACK_PROVIDER_NAME
+    return None
+
+
+def any_provider_rate_limited(conn: sqlite3.Connection) -> bool:
+    """Return True if the primary provider is rate-limited.
+
+    When a fallback provider is configured, returns True only if BOTH primary
+    and fallback are rate-limited (so that the scheduler can still make AI
+    scoring / discussion calls via the fallback when the primary is paused).
+    """
+    return _provider_is_rl(conn, PROVIDER_NAME) and (
+        not FALLBACK_PROVIDER_NAME or _provider_is_rl(conn, FALLBACK_PROVIDER_NAME)
+    )
+
+
+def _provider_is_rl(conn: sqlite3.Connection, provider: str) -> bool:
+    """Check if a single provider is rate-limited or quota-exhausted."""
+    row = conn.execute(
+        "SELECT status, paused_until FROM provider_account_state WHERE provider=?",
+        (provider,),
+    ).fetchone()
+    if not row:
+        return True  # unknown provider counts as unavailable
+    if row["status"] not in ("rate_limited", "quota_exhausted"):
+        return False
+    if row["paused_until"]:
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        return row["paused_until"] > now_str
+    return True  # no pause time but still in rate_limited state
 
 
 def handle_provider_error(conn: sqlite3.Connection, job_id: int, provider: str,
