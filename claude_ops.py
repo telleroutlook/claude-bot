@@ -59,8 +59,9 @@ def run_claude(
     job: sqlite3.Row,
     enable_ultracode: bool = False,
     timeout_secs: int = 2700,
+    provider: str = "zai-glm",
 ) -> tuple[bool, str, int, int]:
-    """Run claude -p and return (success, output_text, token_input, token_output)."""
+    """Run the selected coding agent and return (success, output_text, token_input, token_output)."""
 
     GH_TOKEN = os.environ.get("GH_TOKEN", "")
 
@@ -83,22 +84,36 @@ def run_claude(
     else:
         env["CLAUDE_CODE_DISABLE_WORKFLOWS"] = "1"
 
-    cmd = [
-        "claude", "-p", prompt,
-        "--agent", agent,
-        "--model", model_alias,
-        "--effort", effort,
-        "--permission-mode", "dontAsk",
-        "--tools", "Read,Edit,Write,Glob,Grep,Bash",
-        "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash",
-        "--disallowedTools", "mcp__*",
-        "--strict-mcp-config", "--mcp-config", MCP_CONFIG_PATH,
-        "--max-turns", str(max_turns),
-        "--output-format", "json",
-    ]
-
-    log.info("Running claude: agent=%s model=%s effort=%s turns=%d ultracode=%s",
-             agent, model_alias, effort, max_turns, enable_ultracode)
+    if provider == "codex":
+        model_tier = job["model_tier"] if "model_tier" in job.keys() else "normal"
+        if model_tier == "docs":
+            codex_model = os.environ.get("FALLBACK_CODEX_DOCS_MODEL", "gpt-5.4-mini")
+        else:
+            codex_model = os.environ.get("FALLBACK_CODEX_NORMAL_MODEL", "gpt-5.5")
+        cmd = [
+            "codex", "exec",
+            "--model", codex_model,
+            "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox",
+            prompt,
+        ]
+        log.info("Running codex: model=%s tier=%s timeout=%ds", codex_model, model_tier, timeout_secs)
+    else:
+        cmd = [
+            "claude", "-p", prompt,
+            "--agent", agent,
+            "--model", model_alias,
+            "--effort", effort,
+            "--permission-mode", "dontAsk",
+            "--tools", "Read,Edit,Write,Glob,Grep,Bash",
+            "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash",
+            "--disallowedTools", "mcp__*",
+            "--strict-mcp-config", "--mcp-config", MCP_CONFIG_PATH,
+            "--max-turns", str(max_turns),
+            "--output-format", "json",
+        ]
+        log.info("Running claude: agent=%s model=%s effort=%s turns=%d ultracode=%s",
+                 agent, model_alias, effort, max_turns, enable_ultracode)
 
     try:
         result = subprocess.run(
@@ -111,9 +126,11 @@ def run_claude(
         )
         output = result.stdout + result.stderr
 
-        # Log full Claude output to job log (DEBUG level — visible in file but not console)
-        log.debug("── Claude output (returncode=%d, len=%d) ──\n%s",
-                  result.returncode, len(output), output[:8000])
+        agent_name = "Codex" if provider == "codex" else "Claude"
+
+        # Log full agent output to job log (DEBUG level — visible in file but not console)
+        log.debug("── %s output (returncode=%d, len=%d) ──\n%s",
+                  agent_name, result.returncode, len(output), output[:8000])
 
         # Detect provider errors in output
         if any(code in output for code in ["1302", "1305", "1308", "1309", "1310",
@@ -142,7 +159,7 @@ def run_claude(
             return False, output, tok_in, tok_out
 
         if result.returncode != 0:
-            log.warning("Claude exited with returncode=%d", result.returncode)
+            log.warning("%s exited with returncode=%d", agent_name, result.returncode)
             try:
                 d = json.loads(output.split('\n')[0] if '\n' in output else output)
                 usage = d.get("usage", {})
@@ -151,6 +168,9 @@ def run_claude(
             except Exception:
                 tok_in, tok_out = 0, 0
             return False, output, tok_in, tok_out
+
+        if provider == "codex":
+            return True, output, 0, 0
 
         # Parse JSON result — treat error_max_turns as partial success (may have made changes)
         try:
@@ -173,7 +193,8 @@ def run_claude(
         return True, output, token_input, token_output
 
     except subprocess.TimeoutExpired:
-        log.error("Claude timed out after %ds", timeout_secs)
+        agent_name = "Codex" if provider == "codex" else "Claude"
+        log.error("%s timed out after %ds", agent_name, timeout_secs)
         return False, "timeout", 0, 0
 
 
