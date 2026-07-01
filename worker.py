@@ -457,7 +457,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                 # The direct reviewer API is GLM-only, independent of the implementer provider.
                 handle_provider_error(
                     conn, job_id, "zai-glm",
-                    job.get("model_tier", "normal"),
+                    job["model_tier"] or "normal",
                     "rate limit in reviewer API",
                 )
                 return
@@ -520,7 +520,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
         if not _review_fix_ok and any(x in _review_fix_out for x in ["rate limit", "429", "quota"]):
             log.warning("Review fix hit rate limit — pausing job %d (issue #44)", job_id)
             handle_provider_error(conn, job_id, provider,
-                                  job.get("model_tier", "normal"), _review_fix_out)
+                                  job["model_tier"] or "normal", _review_fix_out)
             return
         git(["add", "-A"], cwd=worktree_path)
         diff_check = git(["diff", "--cached", "--stat"], cwd=worktree_path)
