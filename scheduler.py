@@ -20,7 +20,7 @@ from pathlib import Path
 
 import yaml
 
-from db import open_db, DB_PATH, assert_preflight_ok as _assert_preflight_ok
+from db import open_db, DB_PATH, assert_preflight_ok as _assert_preflight_ok, record_repair
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1424,6 +1424,10 @@ def recover_expired_leases(conn: sqlite3.Connection):
                 updated_at=CURRENT_TIMESTAMP
             WHERE id=?
         """, (row["id"],))
+        record_repair(conn, job_id=row["id"], repo=row["repo"],
+                      issue_number=row["issue_number"],
+                      repair_type="lease_recovery",
+                      detail="expired lease reclaimed from worker %s" % row["lease_owner"])
     if rows:
         conn.commit()
 
@@ -1469,6 +1473,10 @@ def recover_rate_limit_paused_jobs(conn: sqlite3.Connection):
                 updated_at=CURRENT_TIMESTAMP
             WHERE id=?
         """, (row["id"],))
+        record_repair(conn, job_id=row["id"], repo=row["repo"],
+                      issue_number=row["issue_number"],
+                      repair_type="rate_limit_recovery",
+                      detail="rate_limit_paused -> pending (next_retry_at expired)")
 
     conn.commit()
     log.info("Recovered %d rate_limit_paused job(s) to pending", len(rows))

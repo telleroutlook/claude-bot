@@ -787,6 +787,30 @@ def write_status(conn: sqlite3.Connection):
         status["daily_hard_tokens_used"] = daily_hard_tokens
         # Autonomy score dashboard (issue #98)
         status["autonomy"] = compute_autonomy(conn)
+        # Repair history dashboard (issue #95)
+        try:
+            repair_rows = conn.execute("""
+                SELECT repair_type, COUNT(*) as cnt,
+                       MAX(created_at) as last_at
+                FROM repair_history
+                WHERE created_at > datetime('now', '-24 hours')
+                GROUP BY repair_type
+            """).fetchall()
+            repair_summary = {}
+            for r in repair_rows:
+                repair_summary[r["repair_type"]] = {
+                    "count_24h": r["cnt"],
+                    "last_at": r["last_at"],
+                }
+            repair_total = conn.execute(
+                "SELECT COUNT(*) FROM repair_history"
+            ).fetchone()[0]
+            status["repair_history"] = {
+                "total": repair_total,
+                "last_24h_by_type": repair_summary,
+            }
+        except sqlite3.OperationalError:
+            pass
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
             json.dump(status, f, indent=2)
         # Fire Feishu alert if review parse failures exceed threshold (issue #34)
@@ -804,6 +828,25 @@ def write_status(conn: sqlite3.Connection):
                 pass
     except Exception as e:
         log.debug("Could not write status file: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# Repair history (issue #95)
+# ---------------------------------------------------------------------------
+
+def record_repair(conn: sqlite3.Connection, *, job_id: int | None = None,
+                 repo: str | None = None, issue_number: int | None = None,
+                 repair_type: str, detail: str = "") -> None:
+    """Insert a row into the repair_history table. Never raises."""
+    try:
+        conn.execute(
+            "INSERT INTO repair_history (job_id, repo, issue_number, repair_type, detail) "
+            "VALUES (?,?,?,?,?)",
+            (job_id, repo, issue_number, repair_type, detail[:500]),
+        )
+        conn.commit()
+    except Exception as e:
+        log.debug("record_repair failed: %s", e)
 
 
 # ---------------------------------------------------------------------------

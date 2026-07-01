@@ -917,6 +917,16 @@ def requeue_jobs_for_issue(conn, issue_number, error_hash, reason=None):
         conn.commit()
         requeued.append(j["id"])
         log.info("Re-queued job %d (%s)", j["id"], reason)
+        # Record in repair_history (issue #95)
+        try:
+            conn.execute(
+                "INSERT INTO repair_history (job_id, repo, issue_number, repair_type, detail) "
+                "VALUES (?,?,?,?,?)",
+                (j["id"], j["repo"], j["issue_number"], "job_requeue", reason[:500]),
+            )
+            conn.commit()
+        except Exception as e:
+            log.debug("record_repair failed: %s", e)
     return requeued
 
 
