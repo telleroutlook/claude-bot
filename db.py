@@ -546,7 +546,22 @@ def open_db() -> sqlite3.Connection:
     # Schema is managed by the file-based migration framework (issue #8).
     # Every caller of open_db() (worker, scheduler, tests) thus runs the
     # migrations at startup.
-    run_migrations(conn)
+    try:
+        run_migrations(conn)
+    except MigrationError as exc:
+        log.critical(
+            "Migration failed, cannot start: %s — fix the migration files "
+            "or run sync_migration_checksums() after deployment, then restart.",
+            exc,
+        )
+        sys.exit(1)
+    except OSError as exc:
+        log.critical(
+            "Migration failed (filesystem error), cannot start: %s — "
+            "verify MIGRATIONS_DIR (%s) is accessible, then restart.",
+            exc, MIGRATIONS_DIR,
+        )
+        sys.exit(1)
     return conn
 
 
