@@ -266,6 +266,11 @@ def run_local_tests(test_cmds: list[str], worktree_path: str) -> tuple[bool, str
             logs.append(entry)
             log.warning("Test TIMEOUT: %s", cmd)
             return False, "\n".join(logs)
+        except OSError as e:
+            entry = f"$ {cmd}\nOSError: {e}"
+            logs.append(entry)
+            log.error("Test command failed to execute: %s — %s", cmd, e)
+            return False, "\n".join(logs)
     return True, "\n".join(logs)
 
 
