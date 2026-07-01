@@ -23,6 +23,12 @@ import yaml
 from db import open_db, DB_PATH, assert_preflight_ok as _assert_preflight_ok, record_repair
 from model_registry import model_for_tier, DEFAULT_AI_MODEL
 
+# Lazy import — discussion_responder is optional and only called periodically.
+try:
+    from discussion_responder import run_discussion_responder as _run_discussion_responder
+except ImportError:
+    _run_discussion_responder = None
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [scheduler] %(levelname)s %(message)s",
@@ -1765,6 +1771,13 @@ def scheduler_loop():
                     log.info("  @%s %s#%d [%s] %r",
                              row["author_login"], row["repo"], row["issue_number"],
                              row["discussion_state"], row["title"][:45])
+
+            # Periodic discussion responder (every ~10 min, self-throttled)
+            if _run_discussion_responder is not None:
+                try:
+                    _run_discussion_responder(conn)
+                except Exception:
+                    log.exception("Discussion responder error")
 
             # Periodic dep health check (every 30 min) — Change 1
             if time.time() - _last_dep_health_check > 1800:
