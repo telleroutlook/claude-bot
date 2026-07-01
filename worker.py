@@ -50,6 +50,8 @@ from db import (
     get_executable_repos as _get_executable_repos,
     assert_preflight_ok as _assert_preflight_ok,
     record_repair as _record_repair,
+    isolated_db_path_for_worktree,
+    cleanup_isolated_db,
 )
 from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
@@ -278,20 +280,29 @@ def provider_account_is_rate_limited() -> bool:
 
 
 def run_codex_exec(prompt, worktree_path, model):
-    result = subprocess.run(
-        [
-            "codex", "exec",
-            "--model", model,
-            "--skip-git-repo-check",
-            "--dangerously-bypass-approvals-and-sandbox",
-            prompt,
-        ],
-        cwd=worktree_path,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    return result.stdout + result.stderr, result.returncode, 0, 0
+    # Isolate DB_PATH so the codex subprocess (and any code it runs inside the
+    # worktree) never touches the production DB (issue #162).
+    isolated_db = isolated_db_path_for_worktree(worktree_path)
+    env = os.environ.copy()
+    env["DB_PATH"] = isolated_db
+    try:
+        result = subprocess.run(
+            [
+                "codex", "exec",
+                "--model", model,
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                prompt,
+            ],
+            cwd=worktree_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        return result.stdout + result.stderr, result.returncode, 0, 0
+    finally:
+        cleanup_isolated_db(isolated_db)
 
 
 def run_claude(
