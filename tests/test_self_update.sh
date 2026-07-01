@@ -972,6 +972,43 @@ else
 fi
 
 echo ""
+echo "── migration checksum sync ──"
+
+T="$(mktemp -d)"
+mkdir -p "$T/watchdog" "$T/deploy/migrations"
+printf 'SELECT 1;\n' > "$T/deploy/migrations/001_test.sql"
+sqlite3 "$T/db.sqlite3" "
+    CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        checksum TEXT NOT NULL
+    );
+    INSERT INTO schema_migrations(version, checksum) VALUES (1, 'old');
+"
+(
+    set -euo pipefail
+    export DB_PATH="$T/db.sqlite3"
+    export SELF_UPDATE_LOG_DIR="$T/watchdog"
+    export SELF_UPDATE_LOG_FILE="$T/watchdog/self-update.log"
+    export SELF_UPDATE_DEPLOY_DIR="$T/deploy"
+    # shellcheck source=/dev/null
+    source "$SCRIPT"
+    sync_migration_checksums
+) >/dev/null
+expected_checksum=$(
+    python3 - <<'PY'
+import hashlib
+print(hashlib.sha256("SELECT 1;\n".encode("utf-8")).hexdigest())
+PY
+)
+actual_checksum=$(sqlite3 "$T/db.sqlite3" "SELECT checksum FROM schema_migrations WHERE version = 1;")
+if [ "$actual_checksum" = "$expected_checksum" ]; then
+    ok "sync_migration_checksums updates stale checksum"
+else
+    bad "sync_migration_checksums checksum mismatch: expected $expected_checksum got $actual_checksum"
+fi
+
+echo ""
 echo "──"
 echo "results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
