@@ -2059,6 +2059,7 @@ def worker_loop(worker_id: str):
                         outcome = final["state"] if final else "done"
                         release_lease(
                             gh, job["repo"], lease_comment_id, outcome,
+                            bot_id=BOT_ID,
                             now=datetime.now(timezone.utc) if lease_started else None,
                         )
                     except Exception:

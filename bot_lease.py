@@ -499,11 +499,16 @@ def heartbeat_lease(gh, repo: str, comment_id, bot_id: str, job_id,
 
 
 def release_lease(gh, repo: str, comment_id, reason: str,
+                  bot_id: str | None = None,
                   now: datetime | None = None) -> bool:
     """Mark a lease comment as released (job merged / failed / released).
 
     Switches the comment's marker to the ``released`` variant so other bots
     immediately see the issue as available, while keeping the audit trail.
+
+    ``bot_id`` is optional (the worker always has it in scope) so the release
+    is attributed in the logs like every other primitive — see issue #229
+    "Log every claim/heartbeat/release/preempt at INFO with bot_id, repo".
     """
     now = now if now is not None else utc_now()
     body = (
@@ -512,7 +517,8 @@ def release_lease(gh, repo: str, comment_id, reason: str,
     )
     ok = update_comment(gh, repo, comment_id, body)
     if ok:
-        log.info("bot_id lease released comment=%s reason=%s", comment_id, reason)
+        log.info("bot_id=%s lease released comment=%s repo=%s reason=%s",
+                 bot_id, comment_id, repo, reason)
     return ok
 
 
