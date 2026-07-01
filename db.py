@@ -463,7 +463,31 @@ def run_migrations(conn, migrations_dir=None) -> None:
         # DDL and the schema_migrations insert must share a transaction we open.
         started = time.monotonic()
         try:
-            conn.execute("BEGIN")
+            # BEGIN IMMEDIATE acquires a write lock straight away so that
+            # concurrent processes (worker + scheduler) don't both read the
+            # same pending set and race to INSERT the same version into
+            # schema_migrations (PRIMARY KEY collision).  The second process
+            # blocks here until the first commits, then re-checks below.
+            conn.execute("BEGIN IMMEDIATE")
+            # Re-check inside the locked transaction: another process may
+            # have applied this migration while we were waiting for the
+            # lock (version collision avoidance).
+            already = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?",
+                (version,),
+            ).fetchone()
+            if already is not None:
+                conn.execute("ROLLBACK")
+                _append_migration_log(
+                    f"{datetime.now(timezone.utc).isoformat()} "
+                    f"version={version} file={filename} checksum={checksum} "
+                    f"status=SKIPPED_CONCURRENT duration_ms=0"
+                )
+                log.debug(
+                    "Migration %s (v%d) already applied by another process, skipping",
+                    filename, version,
+                )
+                continue
             for stmt in _split_sql_statements(sql):
                 try:
                     conn.execute(stmt)
