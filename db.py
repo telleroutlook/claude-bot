@@ -149,6 +149,7 @@ VALUES
   ('zai-glm', 'docs',   'haiku',  'glm-4.7',     1),
   ('zai-glm', 'normal', 'sonnet', 'glm-4.7',     1),
   ('zai-glm', 'hard',   'opus',   'glm-5.2[1m]', 1);
+-- NOTE: seed values above must match model_registry.MODEL_CONFIGS.
 
 CREATE TABLE IF NOT EXISTS repo_circuit_breaker (
   repo TEXT PRIMARY KEY,

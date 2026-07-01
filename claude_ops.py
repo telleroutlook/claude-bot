@@ -18,6 +18,7 @@ log = logging.getLogger("claude_ops")
 _last_reviewer_tokens: tuple[int, int] = (0, 0)
 
 from git_ops import git, gh
+from model_registry import DEFAULT_AI_MODEL, REVIEW_MODEL
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -255,7 +256,7 @@ def _call_reviewer_api(prompt: str, review_tier: str) -> tuple[dict | None, bool
     base_url = env.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/anthropic").rstrip("/")
     if not token:
         return None
-    model = "glm-5.2" if review_tier == "deep" else "glm-5.2"  # always opus for review
+    model = REVIEW_MODEL  # always opus for review
     try:
         payload = json.dumps({
             "model": model,
@@ -444,7 +445,7 @@ Return plain text, no JSON.
 
 def diagnose_failure(repo: str, issue_number: int, title: str,
                      stage: str, retry_count: int, error: str) -> str:
-    """Call glm-5-turbo to diagnose a job failure. Returns plain text."""
+    """Call DEFAULT_AI_MODEL to diagnose a job failure. Returns plain text."""
     prompt = DIAGNOSIS_PROMPT.format(
         repo=repo, issue_number=issue_number, title=title,
         stage=stage, retry_count=retry_count,
@@ -458,7 +459,7 @@ def diagnose_failure(repo: str, issue_number: int, title: str,
     try:
         import urllib.request
         payload = json.dumps({
-            "model": "glm-5.2",
+            "model": DEFAULT_AI_MODEL,
             "max_tokens": 300,
             "messages": [{"role": "user", "content": prompt}],
         }).encode()
