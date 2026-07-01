@@ -513,8 +513,17 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
         diff_check = git(["diff", "--cached", "--stat"], cwd=worktree_path)
         if diff_check.strip():
             git(["commit", "-m", f"fix: address review findings (#{issue_number})"], cwd=worktree_path)
-            git(["push", "-u", "origin", job["branch"] or f"claude/issue-{issue_number}", "--force"],
-                cwd=worktree_path)
+            branch_prefix = f"claude/issue-{issue_number}-"
+            branches = git(["branch", "--format=%(refname:short)", "--list", f"{branch_prefix}*"],
+                           cwd=worktree_path)
+            push_branch = next(
+                (branch.strip() for branch in branches.splitlines()
+                 if branch.strip().startswith(branch_prefix)),
+                job["branch"],
+            )
+            if not push_branch:
+                raise RuntimeError(f"Could not determine push branch for issue #{issue_number}")
+            git(["push", "-u", "origin", push_branch, "--force"], cwd=worktree_path)
             head_sha = get_pr_head_sha(repo, pr_number)
             conn.execute("UPDATE jobs SET pr_head_sha=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                          (head_sha, job_id))
