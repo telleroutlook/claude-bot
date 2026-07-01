@@ -467,14 +467,15 @@ main() {
         log "=== self-update start ==="
     fi
 
-    # --- Step 1: fetch origin main -----------------------------------------
+    # --- Step 1: fetch from origin --------------------------------------------
     if [ ! -d "$SRC_REPO/.git" ] && [ ! -f "$SRC_REPO/.git" ]; then
         log "SKIP: $SRC_REPO is not a git checkout"
         return 0
     fi
-    # Fetch is read-only (only updates remote-tracking refs), so we run it in
-    # DRY_RUN too — otherwise we cannot tell whether an update is available.
-    if ! git -C "$SRC_REPO" fetch origin main >/dev/null 2>>"$LOG_FILE"; then
+    # Fetch all refs from origin (branches, tags).  Fetch is read-only (only
+    # updates remote-tracking refs), so we run it in DRY_RUN too — otherwise we
+    # cannot tell whether an update is available.
+    if ! git -C "$SRC_REPO" fetch origin >/dev/null 2>>"$LOG_FILE"; then
         log "SKIP: git fetch failed (transient — will retry next cycle)"
         return 0
     fi
