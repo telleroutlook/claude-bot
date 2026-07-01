@@ -47,6 +47,20 @@ ANTHROPIC_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/
 # Fix 5: DRY_RUN mode
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 
+# ---------------------------------------------------------------------------
+# Codex fallback model configuration (mirrors worker.py)
+# ---------------------------------------------------------------------------
+FALLBACK_CODEX_NORMAL_MODEL = os.environ.get("FALLBACK_CODEX_NORMAL_MODEL", "gpt-5.5")
+FALLBACK_CODEX_DOCS_MODEL = os.environ.get("FALLBACK_CODEX_DOCS_MODEL", "gpt-5.4-mini")
+
+# ---------------------------------------------------------------------------
+# Per-patrol model configuration (env-overridable)
+# ---------------------------------------------------------------------------
+PATROL_CODE_REVIEW_MODEL = os.environ.get("PATROL_CODE_REVIEW_MODEL", "glm-5.2")
+PATROL_RESEARCH_MODEL = os.environ.get("PATROL_RESEARCH_MODEL", "glm-5.2")
+PATROL_ITERATION_MODEL = os.environ.get("PATROL_ITERATION_MODEL", "glm-5.2")
+PATROL_SELF_INTROSPECTION_MODEL = os.environ.get("PATROL_SELF_INTROSPECTION_MODEL", "glm-5.2")
+
 # How many issues to file per patrol run per repo (avoid flooding)
 MAX_ISSUES_PER_PATROL = int(os.environ.get("MAX_PATROL_ISSUES", "3"))
 # Minimum hours between patrol runs on the same repo
@@ -369,13 +383,63 @@ def _sanitize_for_prompt(text: str, max_len: int = 500) -> str:
     return text[:max_len]
 
 
-def call_ai(prompt: str, max_tokens: int = 2048, model: str = "glm-5.2") -> str | None:
+def call_codex(prompt: str, max_tokens: int = 2048, model: str | None = None) -> str | None:
+    """Run the codex CLI as a fallback when the primary API is unavailable.
+
+    Uses the ``codex exec`` subcommand (same as worker.py) with the given model.
+    Returns the raw output text, or None on failure.
+    """
+    codex_model = model or FALLBACK_CODEX_NORMAL_MODEL
+    try:
+        result = subprocess.run(
+            [
+                "codex", "exec",
+                "--model", codex_model,
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                prompt,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if result.returncode != 0:
+            log.warning("Codex CLI exited with returncode=%d", result.returncode)
+            return None
+        output = (result.stdout + result.stderr).strip()
+        if not output:
+            return None
+        return output
+    except FileNotFoundError:
+        log.warning("codex CLI not found — cannot use codex fallback")
+        return None
+    except subprocess.TimeoutExpired:
+        log.warning("Codex CLI timed out after 120s")
+        return None
+    except Exception as e:
+        log.warning("Codex CLI call failed: %s", e)
+        return None
+
+
+def call_ai(
+    prompt: str,
+    max_tokens: int = 2048,
+    model: str = "glm-5.2",
+    *,
+    codex_fallback: bool = False,
+) -> str | None:
     """Call the provider. ``model`` defaults to glm-5.2 (per-repo patrols).
 
     Pass ``model=ORG_COHERENCE_MODEL`` (opus) for the cross-repo coherence
     patrol — it needs the higher-capability model to reason across repos.
+
+    When ``codex_fallback=True`` and the primary API call fails, falls back
+    to the codex CLI (if available).
     """
     if not ANTHROPIC_AUTH_TOKEN:
+        if codex_fallback:
+            log.info("No ANTHROPIC_AUTH_TOKEN — trying codex fallback")
+            return call_codex(prompt, max_tokens=max_tokens)
         log.warning("No ANTHROPIC_AUTH_TOKEN — skipping AI call")
         return None
     try:
@@ -399,6 +463,9 @@ def call_ai(prompt: str, max_tokens: int = 2048, model: str = "glm-5.2") -> str 
         return data["content"][0]["text"].strip()
     except Exception as e:
         log.warning("AI call failed: %s", e)
+        if codex_fallback:
+            log.info("Primary API failed — trying codex fallback")
+            return call_codex(prompt, max_tokens=max_tokens)
         return None
 
 
@@ -500,7 +567,7 @@ def patrol_code_review(repo_cfg: dict, repo_path: str) -> list[dict]:
         file_tree=file_tree_safe,
         recent_prs=prs_text_safe,
     )
-    text = call_ai(prompt, max_tokens=1500)
+    text = call_ai(prompt, max_tokens=1500, model=PATROL_CODE_REVIEW_MODEL, codex_fallback=True)
     return parse_issues_from_ai(text)
 
 
@@ -636,7 +703,7 @@ Return ONLY a JSON array:
 ]
 Return [] if no actionable issues."""
 
-    text = call_ai(prompt, max_tokens=800)
+    text = call_ai(prompt, max_tokens=800, model=PATROL_RESEARCH_MODEL, codex_fallback=True)
     return parse_issues_from_ai(text)
 
 
@@ -706,7 +773,7 @@ def patrol_iteration(repo_cfg: dict, repo_path: str) -> list[dict]:
         recent_prs=prs_text,
         open_issues=issues_text,
     )
-    text = call_ai(prompt, max_tokens=1000)
+    text = call_ai(prompt, max_tokens=1000, model=PATROL_ITERATION_MODEL, codex_fallback=True)
     return parse_issues_from_ai(text)
 
 
@@ -1061,7 +1128,7 @@ def classify_cluster(cluster: dict) -> dict:
         sources=sources_safe or "(unknown)",
         sample=sample_safe or "(no sample)",
     )
-    parsed = parse_classification(call_ai(prompt, max_tokens=800))
+    parsed = parse_classification(call_ai(prompt, max_tokens=800, model=PATROL_SELF_INTROSPECTION_MODEL, codex_fallback=True))
     if parsed:
         return parsed
     return heuristic_classification(cluster)
@@ -1582,7 +1649,7 @@ def patrol_org_coherence(
 
     prompt = build_org_coherence_context(repos, org)
     if ai_text is None:
-        ai_text = call_ai(prompt, max_tokens=2000, model=ORG_COHERENCE_MODEL)
+        ai_text = call_ai(prompt, max_tokens=2000, model=ORG_COHERENCE_MODEL, codex_fallback=True)
 
     candidates = parse_org_coherence_issues(ai_text or "", known_repos)
     if not candidates:
@@ -1956,7 +2023,7 @@ def patrol_cross_repo_deps(
 
     prompt = build_cross_repo_deps_context(repos, org)
     if ai_text is None:
-        ai_text = call_ai(prompt, max_tokens=2000, model=CROSS_REPO_DEPS_MODEL)
+        ai_text = call_ai(prompt, max_tokens=2000, model=CROSS_REPO_DEPS_MODEL, codex_fallback=True)
 
     candidates = parse_cross_repo_deps_issues(ai_text or "", known_repos)
     if not candidates:
