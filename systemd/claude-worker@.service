@@ -9,6 +9,7 @@ User=claudebot
 WorkingDirectory=/srv/claude-bot
 EnvironmentFile=/etc/claude-bot/claude-bot.env
 Environment=PYTHONPATH=/srv/claude-bot
+Environment=BOT_ID=claude-bot-py-bigmem-worker-%i
 ExecStart=/usr/bin/python3 /srv/claude-bot/worker.py --worker-id %i
 Restart=always
 RestartSec=10

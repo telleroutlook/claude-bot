@@ -7,6 +7,7 @@ Type=oneshot
 User=claudebot
 WorkingDirectory=/srv/claude-bot
 EnvironmentFile=/etc/claude-bot/claude-bot.env
+Environment=BOT_ID=claude-bot-py-bigmem-patrol
 ExecStart=/usr/bin/python3 /srv/claude-bot/patrol.py
 
 [Install]

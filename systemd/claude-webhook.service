@@ -7,6 +7,7 @@ Type=simple
 User=claudebot
 WorkingDirectory=/srv/claude-bot
 EnvironmentFile=/etc/claude-bot/claude-bot.env
+Environment=BOT_ID=claude-bot-py-bigmem-webhook
 ExecStart=/usr/bin/python3 /srv/claude-bot/webhook_server.py
 Restart=always
 RestartSec=5

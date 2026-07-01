@@ -236,6 +236,31 @@ CRASH_LOOP_WINDOW_SECS = int(os.environ.get("CRASH_LOOP_WINDOW_SECS", "60"))
 
 WORKER_ID = "1"  # overridden by CLI arg
 
+# Cross-bot issue lease coordination (issue #229): every bot process carries a
+# stable BOT_ID so leases can be attributed and preempted across multiple bots
+# sharing the same repositories. ``BOT_ID`` is read at import time so the value
+# is fixed for the lifetime of the process (the systemd unit sets it via
+# ``Environment=BOT_ID=…``).
+try:
+    from bot_lease import get_bot_id as _get_bot_id, LeaseHeartbeat
+    try:
+        from bot_lease import try_claim_lease, release_lease
+    except Exception:  # pragma: no cover - defensive
+        try_claim_lease = None  # type: ignore
+        release_lease = None  # type: ignore
+except Exception:  # pragma: no cover - bot_lease must never block the worker
+    _get_bot_id = None  # type: ignore
+    LeaseHeartbeat = None  # type: ignore
+    try_claim_lease = None  # type: ignore
+    release_lease = None  # type: ignore
+
+#: Master switch for the cross-bot lease gate. When disabled (or when bot_lease
+#: failed to import), the worker proceeds without GitHub-comment coordination —
+#: useful for single-bot setups or offline test runs.
+BOT_LEASE_ENABLED = os.environ.get("BOT_LEASE_ENABLED", "1") not in ("0", "false", "False")
+
+BOT_ID = _get_bot_id(WORKER_ID) if _get_bot_id else f"claude-bot-py-worker-{WORKER_ID}"
+
 
 # ---------------------------------------------------------------------------
 # Logging with worker_id context
@@ -1907,7 +1932,9 @@ def worker_loop(worker_id: str):
     # so an invariant breach never escalates into an opaque mid-job crash.
     _assert_preflight_ok("worker")
     conn = open_db()   # runs db.run_migrations() at startup (issue #8)
-    log.info("Worker %s started. DB=%s", worker_id, DB_PATH)
+    log.info("Worker %s started. DB=%s BOT_ID=%s lease=%s",
+             worker_id, DB_PATH, BOT_ID,
+             "on" if BOT_LEASE_ENABLED else "off")
     check_claude_version()
 
     idle_cycles = 0
@@ -1961,6 +1988,52 @@ def worker_loop(worker_id: str):
                         "continuing without the guard", job["id"],
                     )
 
+            # Cross-bot issue lease (issue #229): before doing any worktree
+            # work, claim the GitHub-comment lease so a second bot cannot pick
+            # up the same issue. A ``None`` result means another bot holds a
+            # fresh lease — release our DB claim and requeue for later. A
+            # transient API error is non-fatal: we log and proceed without a
+            # lease rather than blocking the whole worker.
+            lease_comment_id = None
+            lease_heartbeat_obj = None
+            lease_started = None
+            if BOT_LEASE_ENABLED and try_claim_lease is not None:
+                try:
+                    lease_started = datetime.now(timezone.utc)
+                    lease_comment_id = try_claim_lease(
+                        gh, job["repo"], job["issue_number"],
+                        BOT_ID, job["id"], now=lease_started,
+                    )
+                    if lease_comment_id is None:
+                        log.info(
+                            "Job %d — cross-bot lease held by another bot; "
+                            "releasing DB claim and requeuing", job["id"],
+                        )
+                        conn.execute("""
+                            UPDATE jobs SET state='pending', stage='lease_contended',
+                                lease_owner=NULL, lease_expires_at=NULL,
+                                updated_at=CURRENT_TIMESTAMP
+                            WHERE id=?
+                        """, (job["id"],))
+                        conn.commit()
+                        close_job_log()
+                        _current_job_id = None
+                        time.sleep(15)
+                        continue
+                    # Keep the lease fresh while the job runs (every 60 s).
+                    if LeaseHeartbeat is not None:
+                        lease_heartbeat_obj = LeaseHeartbeat(
+                            gh, job["repo"], lease_comment_id, BOT_ID, job["id"],
+                            started=lease_started,
+                        )
+                        lease_heartbeat_obj.start()
+                except Exception:
+                    log.exception(
+                        "Cross-bot lease claim failed for job %d — "
+                        "continuing without lease", job["id"],
+                    )
+                    lease_comment_id = None
+
             try:
                 execute_job(conn, job)
             except Exception:
@@ -1971,6 +2044,26 @@ def worker_loop(worker_id: str):
                 if not aborted:
                     mark_failed(conn, job["id"], "unhandled exception")
             finally:
+                if lease_heartbeat_obj is not None:
+                    try:
+                        lease_heartbeat_obj.stop()
+                    except Exception:
+                        log.debug("Lease heartbeat stop failed", exc_info=True)
+                # Release the cross-bot lease at every exit path. Determine the
+                # outcome from the final job state so the comment is accurate.
+                if lease_comment_id is not None and release_lease is not None:
+                    try:
+                        final = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job["id"],),
+                        ).fetchone()
+                        outcome = final["state"] if final else "done"
+                        release_lease(
+                            gh, job["repo"], lease_comment_id, outcome,
+                            bot_id=BOT_ID,
+                            now=datetime.now(timezone.utc) if lease_started else None,
+                        )
+                    except Exception:
+                        log.debug("Lease release failed", exc_info=True)
                 if self_edit_heartbeat is not None:
                     self_edit_heartbeat.stop()
                 if self_edit_engaged:
