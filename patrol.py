@@ -24,7 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import yaml
@@ -1171,6 +1171,75 @@ def _log_self_authored(signature: str, decision: str, url: str | None,
         log.debug("log_self_authored failed: %s", e)
 
 
+# Layer 1 (issue #221): signature already addressed upstream
+# Before filing a NEW self-fix issue, look back N days for a closed issue with
+# a matching signature marker or similar title. If found, the underlying bug
+# was already worked on — do NOT file a duplicate.
+
+_SIGNATURE_LOOKBACK_DAYS = int(os.environ.get("SIGNATURE_LOOKBACK_DAYS", "7"))
+
+
+def _closed_issues_matching_title(repo: str, title: str, days: int = _SIGNATURE_LOOKBACK_DAYS) -> list[dict]:
+    """Layer 1: fetch recently CLOSED issues in the repo and return those with a similar title.
+
+    Uses the same title-similarity heuristic as _similar_open_issue.
+    Returns empty list on any error (fail-open — do not block filing on network errors).
+    """
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        out = gh([
+            "issue", "list", "--repo", repo, "--state", "closed",
+            "--search", f"closed:>={since}",
+            "--json", "number,title,closedAt",
+            "--limit", "200",
+        ])
+        if not out:
+            return []
+        items = json.loads(out)
+        return [i for i in items if titles_are_similar(i.get("title", ""), title)]
+    except Exception as e:
+        log.debug("[layer1] closed-issue scan failed for %s: %s", repo, e)
+        return []
+
+
+def _closed_issues_matching_signature(repo: str, signature: str, days: int = _SIGNATURE_LOOKBACK_DAYS) -> list[dict]:
+    """Layer 1: fetch recently CLOSED issues in the repo and check their bodies for the signature marker."""
+    if not signature or signature == "unknown":
+        return []
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        out = gh([
+            "issue", "list", "--repo", repo, "--state", "closed",
+            "--search", f"closed:>={since}",
+            "--json", "number,title,body,closedAt",
+            "--limit", "200",
+        ])
+        if not out:
+            return []
+        items = json.loads(out)
+        marker = f"{SELF_AUTHORED_MARKER}: {signature}"
+        return [i for i in items if marker in (i.get("body") or "")]
+    except Exception as e:
+        log.debug("[layer1] signature scan failed for %s: %s", repo, e)
+        return []
+
+
+def signature_already_addressed_upstream(repo: str, signature: str, title: str) -> dict | None:
+    """Layer 1 (issue #221): was this signature already addressed upstream?
+
+    Returns the matched closed issue dict (from _closed_issues_matching_*) if
+    found, else None. Match either by signature marker in body, or by
+    title similarity to a recently closed issue.
+    """
+    hits = _closed_issues_matching_signature(repo, signature)
+    if hits:
+        return hits[0]
+    hits = _closed_issues_matching_title(repo, title)
+    if hits:
+        return hits[0]
+    return None
+
+
 def file_or_comment_self_introspection(
     conn: sqlite3.Connection, repo: str, cluster: dict, classification: dict,
     open_issues: list[dict],
@@ -1184,6 +1253,20 @@ def file_or_comment_self_introspection(
     """
     signature = cluster.get("signature") or "unknown"
     title = classification.get("title", "").strip() or "[self-fix] recurring error"
+
+    # Layer 1 (issue #221): signature already addressed upstream? If a recently
+    # closed issue has the same signature marker or a similar title, do NOT
+    # file — the underlying bug was already worked on. Fail-open: skip on error.
+    upstream = signature_already_addressed_upstream(repo, signature, title)
+    if upstream:
+        num = upstream.get("number", 0)
+        url = f"https://github.com/{repo}/issues/{num}"
+        log.info(
+            "[layer1] skipping — signature %s / title %r matches recently closed #%d",
+            signature[:12], title[:50], num,
+        )
+        _log_self_authored(signature, "skip-layer1", url, issue_number=num)
+        return {"decision": "skip-layer1", "url": url, "number": num}
 
     # 1. DB-tracked signature match
     existing = _existing_authored_issue(conn, signature)
