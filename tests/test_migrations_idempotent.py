@@ -138,18 +138,18 @@ class TestMigrationsIdempotent(unittest.TestCase):
             # Create a new migration that tries to add a column that already exists
             custom_dir = Path(tmpdir) / "migrations"
             custom_dir.mkdir()
-            (custom_dir / "006_redundant_column.sql").write_text(
+            (custom_dir / "008_redundant_column.sql").write_text(
                 "ALTER TABLE jobs ADD COLUMN crash_loop_count INTEGER NOT NULL DEFAULT 0;\n"
             )
 
             # Should not raise — the column already exists but is silently skipped
             run_migrations(conn, custom_dir)
 
-            # Migration 006 should be recorded as applied
+            # Migration 008 should be recorded as applied
             applied = conn.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()
-            self.assertIn(6, [r["version"] for r in applied])
+            self.assertIn(8, [r["version"] for r in applied])
 
             conn.close()
 
