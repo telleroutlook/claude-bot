@@ -865,6 +865,48 @@ def write_status(conn: sqlite3.Connection):
 
 
 # ---------------------------------------------------------------------------
+# Maintenance windows (issue #123)
+# ---------------------------------------------------------------------------
+
+MAINTENANCE_FLAG_PATH = os.environ.get(
+    "MAINTENANCE_FLAG", "/srv/claude-bot/watchdog/maintenance.active"
+)
+
+
+def is_maintenance_active() -> bool:
+    """Fast check for maintenance mode via the flag file.
+
+    Used by scheduler_loop, claim_job, and patrol to skip work during
+    maintenance windows without hitting the database.
+    """
+    return Path(MAINTENANCE_FLAG_PATH).exists()
+
+
+def get_maintenance_info() -> dict:
+    """Return maintenance window info dict (may be empty when inactive)."""
+    flag = Path(MAINTENANCE_FLAG_PATH)
+    if not flag.exists():
+        return {}
+    try:
+        import json as _json
+        return _json.loads(flag.read_text(encoding="utf-8"))
+    except Exception:
+        return {"reason": "unknown"}
+
+
+def get_maintenance_history(conn: sqlite3.Connection, limit: int = 10) -> list[dict]:
+    """Return recent maintenance windows from the DB (most recent first)."""
+    try:
+        rows = conn.execute(
+            "SELECT * FROM maintenance_windows ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+# ---------------------------------------------------------------------------
 # Repair history (issue #95)
 # ---------------------------------------------------------------------------
 
