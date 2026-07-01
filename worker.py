@@ -50,6 +50,8 @@ from db import (
     get_executable_repos as _get_executable_repos,
     assert_preflight_ok as _assert_preflight_ok,
     record_repair as _record_repair,
+    isolated_db_path_for_worktree,
+    cleanup_isolated_db,
 )
 from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
@@ -122,6 +124,22 @@ def _handle_sigterm(signum, frame):
 
 signal.signal(signal.SIGTERM, _handle_sigterm)
 signal.signal(signal.SIGHUP, _handle_sigterm)
+
+# Self-update takes priority over any task (issue #189). While
+# bin/self-update.sh deploys new code it touches this flag file; the worker
+# defers claiming new jobs until the deploy completes and systemd restarts it
+# with the new code, so the bot's own improvements always run before any task.
+SELF_UPDATE_PENDING_FLAG = os.environ.get(
+    "SELF_UPDATE_PENDING_FLAG", "/srv/claude-bot/watchdog/self-update.pending")
+
+
+def _self_update_pending() -> bool:
+    """True when a self-update deploy is in progress (issue #189)."""
+    try:
+        return os.path.isfile(SELF_UPDATE_PENDING_FLAG)
+    except OSError:
+        return False
+
 
 MIN_CLAUDE_VERSION = (2, 1, 181)
 
@@ -262,20 +280,29 @@ def provider_account_is_rate_limited() -> bool:
 
 
 def run_codex_exec(prompt, worktree_path, model):
-    result = subprocess.run(
-        [
-            "codex", "exec",
-            "--model", model,
-            "--skip-git-repo-check",
-            "--dangerously-bypass-approvals-and-sandbox",
-            prompt,
-        ],
-        cwd=worktree_path,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    return result.stdout + result.stderr, result.returncode, 0, 0
+    # Isolate DB_PATH so the codex subprocess (and any code it runs inside the
+    # worktree) never touches the production DB (issue #162).
+    isolated_db = isolated_db_path_for_worktree(worktree_path)
+    env = os.environ.copy()
+    env["DB_PATH"] = isolated_db
+    try:
+        result = subprocess.run(
+            [
+                "codex", "exec",
+                "--model", model,
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                prompt,
+            ],
+            cwd=worktree_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        return result.stdout + result.stderr, result.returncode, 0, 0
+    finally:
+        cleanup_isolated_db(isolated_db)
 
 
 def run_claude(
@@ -1617,6 +1644,14 @@ def dependencies_satisfied(conn: sqlite3.Connection, job_id: int) -> tuple[bool,
 
 
 def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
+    # Self-update takes priority over any task (issue #189): if a deploy is in
+    # progress, defer claiming so an imminent restart never interrupts a job
+    # started on stale code. Returning None keeps the worker idle until the
+    # deploy completes and systemd restarts it with the new code.
+    if _self_update_pending():
+        log.info("Deferring job claim — self-update pending")
+        return None
+
     provider = "zai-glm"
 
     import provider as _prov

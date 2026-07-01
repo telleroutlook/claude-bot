@@ -12,7 +12,11 @@ Environment=PYTHONPATH=/srv/claude-bot
 ExecStart=/usr/bin/python3 /srv/claude-bot/worker.py --worker-id %i
 Restart=always
 RestartSec=10
-TimeoutStopSec=3600
+# Bounded so a self-update's `systemctl restart` replaces a worker that is
+# mid-job within the self-update service's 10-min budget, instead of stalling
+# up to an hour on an in-flight job (issue #189). The drained job is reset to
+# 'pending' and reclaimed with the new code after the restart.
+TimeoutStopSec=300
 KillMode=mixed
 
 CPUQuota=250%

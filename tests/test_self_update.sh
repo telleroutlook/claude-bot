@@ -6,9 +6,11 @@
 # synthetic databases and assert which conditions block a deploy.
 #
 # These tests cover the safety-critical behaviour: the bot must NEVER deploy
-# while a job is running, while a low-priority job is waiting, while a provider
-# is rate-limited, within the anti-flap window, or while a self-edit lock is
-# held — and must fail CLOSED when the DB cannot be queried.
+# while a low-priority job is waiting, while a provider is rate-limited, within
+# the anti-flap window, or while a self-edit lock is held — and must fail
+# CLOSED when the DB cannot be queried. A 'running' job no longer blocks a
+# deploy (issue #189); it is drained (reset to 'pending' + worker stopped)
+# just before the deploy instead.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -58,10 +60,11 @@ echo "── self-update deploy gate tests ──"
 # 1. Idle + healthy → deploy.
 T="$(setup)";                                    assert_deploy "$T" "idle and healthy deploys"
 
-# 2. A running job blocks.
+# 2. A running job does NOT block deploy any more (issue #189) — it is drained
+#    (reset to 'pending' + worker stopped) just before the deploy instead.
 T="$(setup)"
 sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
-assert_skip "$T" "running job blocks deploy"
+assert_deploy "$T" "running job no longer blocks deploy (drained instead)"
 
 # 3. A low-priority pending job blocks.
 T="$(setup)"
@@ -469,10 +472,10 @@ fi
 # 22. Force gate: idle → deploy.
 T="$(setup)"; assert_force_deploy "$T" "force gate: idle deploys"
 
-# 23. Force gate: running job STILL blocks (hard gate).
+# 23. Force gate: running job does NOT block any more (issue #189) — drained.
 T="$(setup)"
 sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
-assert_force_skip "$T" "force gate: running job still blocks"
+assert_force_deploy "$T" "force gate: running job no longer blocks (drained)"
 
 # 24. Force gate: active self-edit lock STILL blocks (hard gate).
 T="$(setup)"
@@ -586,7 +589,9 @@ else
     bad "soft gate block with expired stall should trigger force deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|DRY_RUN' || echo '(no matching log)')"
 fi
 
-# 31. Integration: hard gate blocks, stall expired → force deploy still blocked.
+# 31. Integration: a running job no longer blocks a deploy (issue #189). The
+#     job is drained (reset to pending) during the real deploy; in DRY_RUN the
+#     deploy simply proceeds past the gate.
 T="$(setup)"
 sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(state,priority) VALUES('running',100);"
 echo "$(( $(date +%s) - 3700 ))" > "$T/watchdog/self-update.stall"
@@ -622,10 +627,105 @@ log_output=$(
         main
     ) 2>&1 || true
 )
-if echo "$log_output" | grep -q "force deploy blocked by hard gates"; then
-    ok "hard gate block with expired stall → force deploy still blocked"
+if echo "$log_output" | grep -q "DRY_RUN: would"; then
+    ok "running job no longer blocks deploy — drained instead (issue #189)"
 else
-    bad "hard gate block with expired stall should block force deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|GATE' || echo '(no matching log)')"
+    bad "running job should not block deploy, got: $(echo "$log_output" | grep -i 'STALL\|FORCE\|GATE\|DRY_RUN' || echo '(no matching log)')"
+fi
+
+# ── Tests for issue #189 drain safety: don't corrupt actively-running jobs ───
+#
+# reset_running_jobs_to_pending must ONLY reclaim ORPHANED 'running' jobs
+# (expired lease — no live worker). A job a worker is still executing has a
+# valid (future) lease and must NOT be forcibly reset: doing so could corrupt a
+# non-transactional/ non-reentrant task mid-flight (e.g. a half-done external
+# API call) or cause a double execution on rerun. Such jobs are released
+# cooperatively by the worker's own SIGTERM handler instead.
+
+echo ""
+echo "── issue #189: drain does not reset actively-leased jobs ──"
+
+# Helper: build a DB whose jobs table has the lease columns used by the drain.
+setup_lease_db() {
+    local tmp
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/watchdog"
+    sqlite3 "$tmp/db.sqlite3" "
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY,
+            state TEXT,
+            priority INTEGER,
+            stage TEXT,
+            lease_owner TEXT,
+            lease_expires_at TEXT
+        );
+    "
+    echo "$tmp"
+}
+
+# Helper: run reset_running_jobs_to_pending against $1 (a temp dir).
+run_reset_running() {
+    local tmp="$1"
+    (
+        set -euo pipefail
+        export DB_PATH="$tmp/db.sqlite3"
+        export SELF_UPDATE_LOG_DIR="$tmp/watchdog"
+        export SELF_UPDATE_LOG_FILE="$tmp/watchdog/self-update.log"
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        reset_running_jobs_to_pending
+    )
+}
+
+# 31a. A 'running' job with a VALID (future) lease is NOT reset — a live worker
+#      may be mid-flight in a non-transactional operation; forcibly resetting it
+#      risks silent corruption or a double execution.
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (1,'running', datetime('now','+30 minutes'));"
+run_reset_running "$T"
+state=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=1;")
+if [ "$state" = "running" ]; then
+    ok "running job with valid lease is NOT reset (no mid-flight corruption)"
+else
+    bad "running job with valid lease should NOT be reset, got state=$state"
+fi
+
+# 31b. A 'running' job with an EXPIRED lease (orphaned — no live worker) IS
+#      reset to 'pending' so it can be reclaimed after the restart.
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (2,'running', datetime('now','-30 minutes'));"
+run_reset_running "$T"
+state=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=2;")
+if [ "$state" = "pending" ]; then
+    ok "orphaned running job (expired lease) is reset to pending"
+else
+    bad "orphaned running job should be reset to pending, got state=$state"
+fi
+
+# 31c. A 'running' job with a NULL lease is treated as orphaned and reset
+#      (consistent with claim_job's expired-lease reclamation).
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (3,'running', NULL);"
+run_reset_running "$T"
+state=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=3;")
+if [ "$state" = "pending" ]; then
+    ok "running job with NULL lease is reset to pending (orphaned)"
+else
+    bad "running job with NULL lease should be reset to pending, got state=$state"
+fi
+
+# 31d. A 'running' job with a valid lease is preserved even when an orphaned
+#      running job is reset in the same pass (only orphans are touched).
+T="$(setup_lease_db)"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (10,'running', datetime('now','+30 minutes'));"
+sqlite3 "$T/db.sqlite3" "INSERT INTO jobs(id,state,lease_expires_at) VALUES (11,'running', datetime('now','-30 minutes'));"
+run_reset_running "$T"
+s_active=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=10;")
+s_orphan=$(sqlite3 "$T/db.sqlite3" "SELECT state FROM jobs WHERE id=11;")
+if [ "$s_active" = "running" ] && [ "$s_orphan" = "pending" ]; then
+    ok "mixed: active job preserved, orphaned job reset in the same pass"
+else
+    bad "mixed reset wrong: active=$s_active orphan=$s_orphan (want running/pending)"
 fi
 
 # 32. Gate passes normally → stall file cleared.
