@@ -299,6 +299,52 @@ class TestBothReviewerCallsFailNoMerge:
         call_kwargs = worker_mod.record_error_event.call_args[1]
         assert call_kwargs.get("category") == "review_parse_failure"
 
+    def test_missing_local_push_branch_is_created_before_force_push(self):
+        """Review-fix push recovers when the selected branch is absent locally."""
+        from worker import _run_review_and_merge
+        import worker as worker_mod
+
+        push_branch = "claude/issue-5-work"
+        job = _make_job(self.conn, id=5, issue_number=5, branch=push_branch)
+        git_calls = []
+
+        def fake_git(args, cwd=None):
+            git_calls.append(list(args))
+            if args == ["diff", "--cached", "--stat"]:
+                return "worker.py | 2 ++"
+            if args == ["branch", "--format=%(refname:short)", "--list", "claude/issue-5-*"]:
+                return ""
+            if args == ["rev-parse", "--verify", f"refs/heads/{push_branch}"]:
+                raise RuntimeError("fatal: Needed a single revision")
+            return ""
+
+        worker_mod.git.side_effect = fake_git
+        worker_mod.run_claude = mock.Mock(return_value=(True, "fixed", 0, 0))
+
+        reviews = [
+            ({"approved": False, "summary": "needs fix", "findings": [{"message": "fix it"}]}, False),
+            ({"approved": True, "summary": "LGTM", "findings": []}, False),
+        ]
+        with mock.patch("worker.run_ai_review", side_effect=reviews):
+            _run_review_and_merge(
+                self.conn, job_id=5, repo="test/repo",
+                base_branch="main", title="test", issue_number=5,
+                model_alias="sonnet", effort="high", review_tier="light",
+                repo_cfg={}, job=job,
+                worktree_path="/tmp/wt", pr_number="29",
+                head_sha="abc1234567890", pr_url="https://example.com/pr/29",
+                automerge=False, review_retries=0, max_review=2,
+                bare_repo_path="/tmp/bare",
+            )
+
+        rev_parse = ["rev-parse", "--verify", f"refs/heads/{push_branch}"]
+        checkout = ["checkout", "-b", push_branch]
+        push = ["push", "-u", "origin", push_branch, "--force"]
+        assert rev_parse in git_calls
+        assert checkout in git_calls
+        assert push in git_calls
+        assert git_calls.index(rev_parse) < git_calls.index(checkout) < git_calls.index(push)
+
 
 # ---------------------------------------------------------------------------
 # Test 3: SHA mismatch override only when status=success

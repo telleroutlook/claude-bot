@@ -323,6 +323,15 @@ def run_claude(
     )
 
 
+def _ensure_local_branch_exists(worktree_path: str, branch: str) -> None:
+    """Create the selected push branch when review fixes left HEAD detached."""
+    try:
+        git(["rev-parse", "--verify", f"refs/heads/{branch}"], cwd=worktree_path)
+    except RuntimeError:
+        log.warning("Local branch %s missing before review-fix push; creating it", branch)
+        git(["checkout", "-b", branch], cwd=worktree_path)
+
+
 # ---------------------------------------------------------------------------
 # repos.yml helpers
 # ---------------------------------------------------------------------------
@@ -527,6 +536,7 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
             )
             if not push_branch:
                 raise RuntimeError(f"Could not determine push branch for issue #{issue_number}")
+            _ensure_local_branch_exists(worktree_path, push_branch)
             git(["push", "-u", "origin", push_branch, "--force"], cwd=worktree_path)
             head_sha = get_pr_head_sha(repo, pr_number)
             conn.execute("UPDATE jobs SET pr_head_sha=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
