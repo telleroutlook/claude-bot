@@ -88,13 +88,22 @@ release_stale_self_edit() {
     [ -z "$stale_ids" ] && return 0
 
     mkdir -p "$WATCHDOG_STATE_DIR"
-    local ts jid
+    local ts jid affected
     while IFS= read -r jid; do
         [ -z "$jid" ] && continue
-        sqlite3 "$DB_PATH" \
+        # Re-check engaged_at in the UPDATE so that a heartbeat that
+        # refreshed the lock between SELECT and UPDATE is not incorrectly
+        # force-released (atomic stale guard).
+        affected=$(sqlite3 "$DB_PATH" \
             "UPDATE self_edit_locks
              SET status='force_released', released_at=CURRENT_TIMESTAMP
-             WHERE job_id=$jid AND status='active';" 2>/dev/null || true
+             WHERE job_id=$jid AND status='active'
+               AND engaged_at < datetime('now','-${SELF_EDIT_STALE_MINUTES} minutes');
+            SELECT changes();" \
+            2>/dev/null || echo 0)
+        if [ "${affected:-0}" -eq 0 ]; then
+            continue  # heartbeat refreshed engaged_at — skip
+        fi
         ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
         printf '{"ts":"%s","event":"force_release","job_id":%s,"reason":"stale: held > %s min"}\n' \
             "$ts" "$jid" "$SELF_EDIT_STALE_MINUTES" >> "$SELF_EDIT_LOG_FILE"
@@ -142,6 +151,11 @@ check_db_health() {
         fi
     fi
 }
+
+# Self-edit safety net (issue #6): force-release stale self-edit locks BEFORE
+# checking services — a crashed worker must not pin the bot in self-edit mode
+# and suppress service restarts for an entire cycle.
+release_stale_self_edit
 
 for service in "${SERVICES[@]}"; do
     state=$(systemctl is-active "$service" 2>/dev/null || echo "unknown")
@@ -242,10 +256,6 @@ PYEOF
 
 # DB health check
 check_db_health
-
-# Self-edit safety net (issue #6): force-release stale self-edit locks so a
-# crashed worker cannot pin the bot in self-edit mode indefinitely.
-release_stale_self_edit
 
 # Queue deadlock check
 check_queue_health

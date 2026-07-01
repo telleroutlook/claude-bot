@@ -274,14 +274,20 @@ def force_release_stale(conn: sqlite3.Connection,
 
     released: list[dict] = []
     for r in rows:
-        conn.execute(
+        # Re-check engaged_at in the UPDATE so that a heartbeat that
+        # refreshed the lock between our SELECT and UPDATE is not
+        # incorrectly force-released (atomic stale guard).
+        cur = conn.execute(
             """
             UPDATE self_edit_locks
                SET status='force_released', released_at=CURRENT_TIMESTAMP
              WHERE job_id=? AND status='active'
+               AND engaged_at < datetime('now', ?)
             """,
-            (r[0],),
+            (r[0], modifier),
         )
+        if cur.rowcount == 0:
+            continue  # heartbeat refreshed engaged_at — skip
         entry = {
             "job_id": int(r[0]),
             "repo": r[1],

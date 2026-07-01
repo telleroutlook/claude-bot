@@ -181,6 +181,27 @@ class StaleReleaseTests(unittest.TestCase):
         self_edit.force_release_stale(self.conn)
         self.assertNotIn("SELF_EDIT_MODE", os.environ)
 
+    def test_force_release_skips_lock_refreshed_by_heartbeat(self):
+        """A lock that appears stale in the SELECT but whose engaged_at is
+        refreshed (e.g. by a heartbeat) before the UPDATE must NOT be
+        force-released (atomic stale guard)."""
+        self._engage_at(207, minutes_ago=45)
+        # Simulate a heartbeat refreshing engaged_at right after our SELECT
+        # would have run but before the UPDATE executes.
+        self.conn.execute(
+            "UPDATE self_edit_locks SET engaged_at=CURRENT_TIMESTAMP "
+            "WHERE job_id=207 AND status='active'"
+        )
+        self.conn.commit()
+        # The lock is no longer stale, so force_release_stale must skip it.
+        released = self_edit.force_release_stale(self.conn)
+        self.assertEqual(released, [])
+        row = self.conn.execute(
+            "SELECT status FROM self_edit_locks WHERE job_id=207"
+        ).fetchone()
+        self.assertEqual(row["status"], "active")
+        self.assertTrue(self_edit.is_any_active(self.conn))
+
 
 class AuditLogTests(unittest.TestCase):
     """Required log entries appear in self-edit.log."""
