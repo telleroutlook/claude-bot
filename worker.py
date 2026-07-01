@@ -959,15 +959,64 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
         log.warning("Could not capture diff: %s", e)
 
     # Empty-PR detector (issue #12, consolidated): if Claude finished without a
-    # meaningful diff (< 3 changed lines), block the job up-front with a
-    # distinct stage so it is diagnosable instead of failing at push time.
+    # meaningful diff (< 3 changed lines), run a judgment step after repeated
+    # failures to determine if the issue is already resolved (issue #84).
     diff_lines = combined.count("\n") + 1 if combined else 0
     if diff_lines < 3:
-        mark_blocked(
-            conn, job_id,
-            "Claude produced an empty or trivial diff (%d line(s)) — nothing to PR" % diff_lines,
-            stage="empty_diff_detected",
+        # Increment consecutive empty-diff counter
+        consecutive = (job["consecutive_empty_diff_count"] or 0) + 1
+        conn.execute(
+            "UPDATE jobs SET consecutive_empty_diff_count=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (consecutive, job_id),
         )
+        conn.commit()
+
+        threshold = int(os.environ.get("EMPTY_DIFF_JUDGE_THRESHOLD", "2"))
+        if consecutive >= threshold and repo_cfg.get("mode") != "discuss_only":
+            # Run a lightweight judgment: is this issue already resolved?
+            judgment_prompt = (
+                f"Issue #{issue_number} in {repo}: {title}\n\n"
+                f"You have produced an empty diff {consecutive} time(s). "
+                f"Read the relevant source files and answer with ONE word only: "
+                f"RESOLVED (if the change described is already present) "
+                f"or RETRY (if the change still needs to be made)."
+            )
+            log.info("Running empty-diff judgment (attempt %d >= threshold %d)", consecutive, threshold)
+            judgment_out, _, _, _ = run_claude(
+                prompt=judgment_prompt,
+                worktree_path=worktree_path,
+                model_alias=model_alias,
+                effort="low",
+                agent="implementer",
+                max_turns=3,
+                repo_cfg=repo_cfg,
+                job=job,
+            )
+            if "RESOLVED" in (judgment_out or "").upper():
+                comment = (
+                    f"\U0001f916 **Auto-closing** after {consecutive} empty-diff attempt(s): "
+                    f"this issue appears to already be resolved in the current codebase. "
+                    f"Closing automatically. Reopen with more context if the fix is still needed."
+                )
+                try:
+                    gh(["issue", "comment", str(issue_number), "--repo", repo, "--body", comment])
+                    gh(["issue", "close", str(issue_number), "--repo", repo, "--reason", "completed"])
+                    log.info("Auto-closed issue #%d as already resolved", issue_number)
+                except Exception as e:
+                    log.warning("Could not auto-close issue: %s", e)
+                mark_blocked(conn, job_id, "Auto-closed: already resolved", stage="auto_closed_resolved")
+            else:
+                mark_blocked(
+                    conn, job_id,
+                    "Empty diff after %d attempt(s) — RETRY judgment, will re-queue" % consecutive,
+                    stage="empty_diff_detected",
+                )
+        else:
+            mark_blocked(
+                conn, job_id,
+                "Claude produced an empty or trivial diff (%d line(s)) — nothing to PR" % diff_lines,
+                stage="empty_diff_detected",
+            )
         return
 
     conn.execute("UPDATE jobs SET stage='pushing', updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
