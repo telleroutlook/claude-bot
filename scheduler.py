@@ -1774,10 +1774,20 @@ def scheduler_loop():
 
             # Periodic discussion responder (every ~10 min, self-throttled)
             if _run_discussion_responder is not None:
-                try:
-                    _run_discussion_responder(conn)
-                except Exception:
-                    log.exception("Discussion responder error")
+                _dr_table_ok = conn.execute(
+                    "SELECT 1 FROM sqlite_master"
+                    " WHERE type='table' AND name='discussion_replies'"
+                ).fetchone() is not None
+                if not _dr_table_ok:
+                    log.warning(
+                        "Discussion responder skipped: discussion_replies "
+                        "table missing (migration 008 not yet applied?)"
+                    )
+                else:
+                    try:
+                        _run_discussion_responder(conn)
+                    except sqlite3.Error:
+                        log.exception("Discussion responder database error")
 
             # Periodic dep health check (every 30 min) — Change 1
             if time.time() - _last_dep_health_check > 1800:
