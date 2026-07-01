@@ -10,6 +10,8 @@ import re
 import shlex
 import sqlite3
 import subprocess
+import tempfile
+from pathlib import Path
 
 log = logging.getLogger("claude_ops")
 
@@ -27,6 +29,28 @@ from model_registry import DEFAULT_AI_MODEL, REVIEW_MODEL
 JOB_HARD_TIMEOUT_SECS = int(os.environ.get("JOB_HARD_TIMEOUT_SECS", "2700"))  # 45 min
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 MCP_CONFIG_PATH = os.environ.get("MCP_CONFIG_PATH", "/srv/claude-bot/empty-mcp.json")
+
+
+# ---------------------------------------------------------------------------
+# Worktree DB isolation (issue #162)
+# ---------------------------------------------------------------------------
+
+def isolated_db_path_for_worktree(worktree_path: str) -> str:
+    wt_name = Path(worktree_path).name or "worktree"
+    fd, path = tempfile.mkstemp(suffix=".sqlite3", prefix=f"worktree_{wt_name}_db_")
+    os.close(fd)
+    return path
+
+
+def cleanup_isolated_db(path) -> None:
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log.debug("could not remove isolated worktree DB %s: %s", path, e)
 
 
 # ---------------------------------------------------------------------------
