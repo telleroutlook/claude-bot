@@ -382,8 +382,10 @@ def run_migrations(conn, migrations_dir=None) -> None:
       recorded, in ascending version order. Each migration file is wrapped in
       its own BEGIN; ... COMMIT; transaction.
     - Records a SHA256 checksum of each applied file's contents.
-    - Aborts with a clear error if an already-applied migration's checksum
-      changed — migrations are immutable.
+    - Raises :class:`MigrationError` if an already-applied migration's
+      checksum changed (immutable checksums).  Intentional checksum
+      reconciliation after a deploy is the responsibility of
+      ``sync_migration_checksums()`` in ``self-update.sh``.
     - Idempotent: re-running against an up-to-date DB is a no-op.
     - A failed migration is rolled back (no partial state).
     - A pre-framework legacy DB (tables present, no recorded migrations) is
@@ -418,17 +420,23 @@ def run_migrations(conn, migrations_dir=None) -> None:
         checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
 
         # Already applied — verify the checksum is unchanged (immutable).
+        # On mismatch, raise MigrationError: the file may have been tampered
+        # with or accidentally modified.  Intentional checksum reconciliation
+        # after a deploy is handled by sync_migration_checksums() in
+        # self-update.sh, not here.
         if version in applied:
             if applied[version] != checksum:
                 _append_migration_log(
                     f"{datetime.now(timezone.utc).isoformat()} "
-                    f"version={version} file={filename} status=CORRUPTED "
+                    f"version={version} file={filename} status=CHECKSUM_MISMATCH "
                     f"recorded={applied[version]} actual={checksum}"
                 )
                 raise MigrationError(
-                    f"Migration {filename} (version {version}) checksum changed "
-                    f"after it was applied — migrations are immutable. Restore "
-                    f"the original file or add a new migration instead."
+                    f"Migration {filename} (version {version}) checksum "
+                    f"mismatch: recorded={applied[version][:16]}… "
+                    f"actual={checksum[:16]}… — migration already applied but "
+                    f"file on disk has changed.  If this is intentional, run "
+                    f"sync_migration_checksums() after deployment."
                 )
             _append_migration_log(
                 f"{datetime.now(timezone.utc).isoformat()} "
