@@ -266,6 +266,11 @@ def run_local_tests(test_cmds: list[str], worktree_path: str) -> tuple[bool, str
             logs.append(entry)
             log.warning("Test TIMEOUT: %s", cmd)
             return False, "\n".join(logs)
+        except OSError as exc:
+            entry = f"$ {cmd}\nOSError during subprocess creation: {exc}"
+            logs.append(entry)
+            log.error("Test subprocess FAILED to start: %s — %s", cmd, exc)
+            return False, "\n".join(logs)
     return True, "\n".join(logs)
 
 
