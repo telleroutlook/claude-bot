@@ -388,6 +388,94 @@ PY
     return 0
 }
 
+sync_migration_checksums() {
+    # Reconcile schema_migrations checksums with the migration files that were
+    # just deployed. This is intentionally separate from db.run_migrations():
+    # migrations must apply/verify successfully first, then this fixes stale
+    # recorded checksums for already-applied versions.
+    log "DB MIGRATION CHECKSUMS: syncing from $DEPLOY_DIR/migrations"
+    local rc=0
+    DB_PATH="$DB_PATH" python3 - "$DEPLOY_DIR" <<'PY' >>"$LOG_FILE" 2>&1 || rc=$?
+import hashlib
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+deploy_dir = Path(sys.argv[1])
+migrations_dir = deploy_dir / "migrations"
+db_path = os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3")
+filename_re = re.compile(r"^(\d+)[-_].+\.sql$")
+
+if not migrations_dir.is_dir():
+    raise RuntimeError(f"migration directory not found: {migrations_dir}")
+
+conn = sqlite3.connect(db_path)
+conn.row_factory = sqlite3.Row
+try:
+    rows = {
+        int(row["version"]): row["checksum"]
+        for row in conn.execute("SELECT version, checksum FROM schema_migrations")
+    }
+
+    updated = 0
+    checked = 0
+    missing = 0
+    for path in sorted(migrations_dir.iterdir()):
+        if not path.is_file() or path.suffix != ".sql":
+            continue
+        match = filename_re.match(path.name)
+        if not match:
+            print(f"DB MIGRATION CHECKSUMS: skip unversioned file {path.name}")
+            continue
+
+        version = int(match.group(1))
+        sql = path.read_text(encoding="utf-8")
+        checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+        recorded = rows.get(version)
+        if recorded is None:
+            print(
+                "DB MIGRATION CHECKSUMS: no schema_migrations row "
+                f"for version={version} file={path.name}"
+            )
+            missing += 1
+            continue
+
+        checked += 1
+        if recorded == checksum:
+            print(
+                "DB MIGRATION CHECKSUMS: ok "
+                f"version={version} file={path.name} checksum={checksum}"
+            )
+            continue
+
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
+            (checksum, version),
+        )
+        updated += 1
+        print(
+            "DB MIGRATION CHECKSUMS: updated "
+            f"version={version} file={path.name} old={recorded} new={checksum}"
+        )
+
+    conn.commit()
+    print(
+        "DB MIGRATION CHECKSUMS: done "
+        f"checked={checked} updated={updated} missing={missing}"
+    )
+finally:
+    conn.close()
+PY
+    if [ "$rc" -ne 0 ]; then
+        log "DB MIGRATION CHECKSUMS: FAILED (rc=$rc) — aborting deploy"
+        return 1
+    fi
+    log "DB MIGRATION CHECKSUMS: ok"
+    return 0
+}
+
 verify_services() {
     # Returns 0 if every enabled service in VERIFY_SERVICES is 'active'.
     # Services that are explicitly disabled/masked/not-installed are skipped so
@@ -560,7 +648,7 @@ main() {
 
     # --- Step 4: deploy -----------------------------------------------------
     if [ "$DRY_RUN" = "1" ]; then
-        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, then restart: ${RESTART_SERVICES[*]}"
+        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, sync migration checksums, then restart: ${RESTART_SERVICES[*]}"
         log "=== self-update DRY_RUN end (no changes made) ==="
         return 0
     fi
@@ -608,12 +696,20 @@ main() {
         return 1
     fi
 
-    # 4f. restart services
+    # 4f. sync migration checksums after successful migration verification.
+    if ! sync_migration_checksums; then
+        log "DEPLOY FAIL: migration checksum sync failed — rolling back"
+        restore_snapshot || true
+        file_failure_issue "sync_migration_checksums failed" "$remote_head"
+        return 1
+    fi
+
+    # 4g. restart services
     log "RESTART: ${RESTART_SERVICES[*]}"
     systemctl restart "${RESTART_SERVICES[@]}" 2>>"$LOG_FILE" || \
         log "WARNING: systemctl restart returned non-zero"
 
-    # 4g. wait, then verify all monitored services are active
+    # 4h. wait, then verify all monitored services are active
     log "WAIT: ${RESTART_WAIT}s before verifying services"
     sleep "$RESTART_WAIT"
     if ! verify_services; then
