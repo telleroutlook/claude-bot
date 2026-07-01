@@ -184,6 +184,116 @@ class TestMigrationsIdempotent(unittest.TestCase):
 
             conn.close()
 
+    def test_checksum_mismatch_on_applied_migration_does_not_crash(self):
+        """A checksum mismatch on an already-applied migration is non-fatal.
+
+        When a migration file's content changes after it was applied (e.g.
+        updated comments or formatting), run_migrations should log a warning,
+        update the recorded checksum, and continue — not raise MigrationError.
+        Regression test for issue #183.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test.db")
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+
+            # Use a copy of the real migrations so we can mutate one
+            custom_dir = Path(tmpdir) / "migrations"
+            custom_dir.mkdir()
+            for src in sorted(MIGRATIONS_DIR.iterdir()):
+                if src.is_file() and src.name.endswith(".sql"):
+                    (custom_dir / src.name).write_text(
+                        src.read_text(encoding="utf-8"), encoding="utf-8"
+                    )
+
+            # Apply all migrations
+            run_migrations(conn, custom_dir)
+
+            # Record the original checksum for migration 002
+            row = conn.execute(
+                "SELECT checksum FROM schema_migrations WHERE version = 2"
+            ).fetchone()
+            original_checksum = row["checksum"]
+
+            # Mutate migration 002 (append a comment) to change its checksum
+            m002_path = custom_dir / "002_add_crash_loop_count.sql"
+            original_content = m002_path.read_text(encoding="utf-8")
+            m002_path.write_text(
+                original_content + "\n-- added comment for checksum change\n",
+                encoding="utf-8",
+            )
+            new_checksum = hashlib.sha256(
+                m002_path.read_text(encoding="utf-8").encode("utf-8")
+            ).hexdigest()
+            self.assertNotEqual(original_checksum, new_checksum)
+
+            # Re-run migrations — should NOT raise MigrationError
+            run_migrations(conn, custom_dir)
+
+            # The recorded checksum should have been updated to the new one
+            row = conn.execute(
+                "SELECT checksum FROM schema_migrations WHERE version = 2"
+            ).fetchone()
+            self.assertEqual(row["checksum"], new_checksum,
+                             "Recorded checksum should be updated to match file")
+
+            # A third run should be a clean no-op (no warning, no checksum change)
+            run_migrations(conn, custom_dir)
+            row = conn.execute(
+                "SELECT checksum FROM schema_migrations WHERE version = 2"
+            ).fetchone()
+            self.assertEqual(row["checksum"], new_checksum)
+
+            conn.close()
+
+    def test_checksum_mismatch_with_pending_migration_applies_pending(self):
+        """Pending migrations with higher versions are still applied even if
+        an earlier applied migration has a checksum mismatch."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test.db")
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+
+            # Copy only the first two migrations
+            custom_dir = Path(tmpdir) / "migrations"
+            custom_dir.mkdir()
+            for name in ("001_baseline.sql", "002_add_crash_loop_count.sql"):
+                src = MIGRATIONS_DIR / name
+                (custom_dir / name).write_text(
+                    src.read_text(encoding="utf-8"), encoding="utf-8"
+                )
+
+            # Apply migrations 1-2
+            run_migrations(conn, custom_dir)
+
+            # Mutate migration 002 to change its checksum
+            m002 = custom_dir / "002_add_crash_loop_count.sql"
+            m002.write_text(
+                m002.read_text(encoding="utf-8") + "\n-- updated\n",
+                encoding="utf-8",
+            )
+
+            # Add a new migration 003
+            (custom_dir / "003_new_feature.sql").write_text(
+                "ALTER TABLE jobs ADD COLUMN test_col_x TEXT DEFAULT '';\n"
+            )
+
+            # Run migrations — 002 checksum mismatch should not block 003
+            run_migrations(conn, custom_dir)
+
+            applied = [r["version"] for r in conn.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()]
+            self.assertIn(3, applied, "Pending migration 003 should be applied")
+
+            # Verify new column exists
+            cols = [r[1] for r in conn.execute(
+                "PRAGMA table_info(jobs)"
+            ).fetchall()]
+            self.assertIn("test_col_x", cols)
+
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

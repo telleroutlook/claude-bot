@@ -359,9 +359,11 @@ compile_check() {
 run_db_migrations() {
     # Apply pending DB schema migrations against the LIVE db using the NEWLY
     # deployed code (so call AFTER deploy_code + compile_check, BEFORE the
-    # service restart). Uses db.run_migrations(): a checksum mismatch on an
-    # applied migration or a failed migration raises and we abort + roll back
-    # rather than restarting services on top of a half-migrated DB.
+    # service restart). Uses db.run_migrations(): a failed migration raises
+    # and we abort + roll back rather than restarting services on top of a
+    # half-migrated DB.  Checksum mismatches on already-applied migrations
+    # are non-fatal (warning + checksum update) so that updated file
+    # formatting/comments do not block deployments.
     #
     # The migration audit is written to MIGRATION_LOG_FILE
     # (/srv/claude-bot/watchdog/migration.log) by db.py itself.

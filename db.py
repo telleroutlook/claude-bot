@@ -382,8 +382,10 @@ def run_migrations(conn, migrations_dir=None) -> None:
       recorded, in ascending version order. Each migration file is wrapped in
       its own BEGIN; ... COMMIT; transaction.
     - Records a SHA256 checksum of each applied file's contents.
-    - Aborts with a clear error if an already-applied migration's checksum
-      changed — migrations are immutable.
+    - Warns (but does not abort) if an already-applied migration's checksum
+      changed: the recorded checksum is updated to the new value and the
+      migration is skipped.  This allows deployments that update migration
+      file formatting/comments to proceed without crashing the worker.
     - Idempotent: re-running against an up-to-date DB is a no-op.
     - A failed migration is rolled back (no partial state).
     - A pre-framework legacy DB (tables present, no recorded migrations) is
@@ -422,14 +424,30 @@ def run_migrations(conn, migrations_dir=None) -> None:
             if applied[version] != checksum:
                 _append_migration_log(
                     f"{datetime.now(timezone.utc).isoformat()} "
-                    f"version={version} file={filename} status=CORRUPTED "
+                    f"version={version} file={filename} status=CHECKSUM_UPDATED "
                     f"recorded={applied[version]} actual={checksum}"
                 )
-                raise MigrationError(
-                    f"Migration {filename} (version {version}) checksum changed "
-                    f"after it was applied — migrations are immutable. Restore "
-                    f"the original file or add a new migration instead."
+                log.warning(
+                    "Migration %s (version %d) checksum changed "
+                    "(recorded=%s…, actual=%s…) — migration already applied, "
+                    "updating recorded checksum and continuing",
+                    filename, version,
+                    applied[version][:16], checksum[:16],
                 )
+                # Update the recorded checksum so we don't warn on every
+                # startup and so sync_migration_checksums() stays in sync.
+                try:
+                    conn.execute(
+                        "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
+                        (checksum, version),
+                    )
+                    conn.commit()
+                except Exception as e:
+                    log.warning(
+                        "Could not update checksum for migration %s: %s",
+                        filename, e,
+                    )
+                continue
             _append_migration_log(
                 f"{datetime.now(timezone.utc).isoformat()} "
                 f"version={version} file={filename} checksum={checksum} "
