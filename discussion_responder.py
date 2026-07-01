@@ -403,14 +403,27 @@ def _post_discussion_comment(
     """Post a comment reply to a discussion using GraphQL.
 
     Returns True on success.
+
+    Uses a parameterised GraphQL mutation (variables dict) so that *body*
+    is never interpolated into the query string — preventing injection.
     """
-    # Escape double quotes in the body for GraphQL string
-    escaped = body.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     mutation = (
-        f'mutation {{addDiscussionComment(input:{{discussionId:"{comment_node_id}",'
-        f'body:"{escaped}"}}){{comment{{databaseId,author{{login}},body}}}}'
+        'mutation($input: AddDiscussionCommentInput!){'
+        'addDiscussionComment(input:$input){'
+        'comment{databaseId,author{login},body}'
+        '}}'
     )
-    out = _gh(["api", "graphql", "-f", f"query={mutation}"])
+    variables = json.dumps({
+        "input": {
+            "discussionId": comment_node_id,
+            "body": body,
+        }
+    })
+    out = _gh([
+        "api", "graphql",
+        "-f", f"query={mutation}",
+        "-f", f"variables={variables}",
+    ])
     if out and "errors" not in out:
         log.info(
             "Posted reply to %s discussion #%d",
@@ -621,6 +634,9 @@ def run_discussion_responder(conn: sqlite3.Connection) -> int:
                         "Recorded reply in discussion_replies: %s #%d comment %d",
                         repo, disc_num, db_id,
                     )
+                    # One reply per discussion per cycle — stop processing
+                    # further comments in this thread.
+                    break
                 else:
                     log.warning(
                         "Failed to post reply to %s discussion #%d comment by @%s",

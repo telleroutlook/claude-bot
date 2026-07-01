@@ -1,23 +1,17 @@
--- 008_discussion_replies.sql — discussion reply dedup table (issue #30).
+-- 008_discussion_replies.sql — discussion reply tracking (issue #30).
 --
--- Tracks which external discussion comments the bot has replied to,
--- preventing duplicate replies. One row per posted bot reply.
-
-BEGIN;
+-- Records which discussion comments the bot has replied to, enabling
+-- deduplication (INSERT OR IGNORE) and per-discussion cooldown gating.
+--
+-- Uses a composite PRIMARY KEY on the business tuple (repo, discussion_number,
+-- comment_id) rather than a separate id + UNIQUE constraint.  This ensures
+-- INSERT OR IGNORE conflicts on the rowid itself (not merely on an auxiliary
+-- index), making the deduplication mechanism robust.
 
 CREATE TABLE IF NOT EXISTS discussion_replies (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
   discussion_number INTEGER NOT NULL,
   comment_id INTEGER NOT NULL,
   replied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(repo, discussion_number, comment_id)
+  PRIMARY KEY (repo, discussion_number, comment_id)
 );
-
-CREATE INDEX IF NOT EXISTS idx_discussion_replies_repo
-  ON discussion_replies(repo, replied_at);
-
-CREATE INDEX IF NOT EXISTS idx_discussion_replies_cooldown
-  ON discussion_replies(repo, discussion_number, replied_at);
-
-COMMIT;

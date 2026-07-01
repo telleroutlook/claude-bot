@@ -101,22 +101,13 @@ def _open_test_db():
     """Create a fresh test DB with the discussion_replies table.
 
     Uses a unique temp DB per call so tests don't share state.
+    The table is created by migration 008_discussion_replies.sql via
+    db.open_db() → run_migrations().
     """
     db_path = os.path.join(_TMP, f"test-{os.getpid()}-{time.time_ns()}.sqlite3")
     os.environ["DB_PATH"] = db_path
     db.DB_PATH = db_path  # update the module-level constant so open_db() uses the new path
     conn = db.open_db()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS discussion_replies (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          repo TEXT NOT NULL,
-          discussion_number INTEGER NOT NULL,
-          comment_id INTEGER NOT NULL,
-          replied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          UNIQUE(repo, discussion_number, comment_id)
-        )
-    """)
-    conn.commit()
     return conn
 
 
