@@ -71,7 +71,7 @@ Last 3 merged PRs:
 - docs: update README with new architecture diagram
 """
 
-# Sample AI reply
+# Sample AI reply — must be >= 100 words to pass the word-count guardrail
 SAMPLE_AI_REPLY = (
     "Great question about ScopeLease! The current implementation lives in "
     "`src/scope/lease.rs` where the `ScopeLease` struct tracks TTL via a "
@@ -80,6 +80,11 @@ SAMPLE_AI_REPLY = (
     "The roadmap shows cross-scope communication as the v0.2 milestone, "
     "which would allow ScopeLease instances to coordinate across WASM "
     "module boundaries. That's still planned — not shipped yet. "
+    "If you look at the `ScopeLease::new()` constructor in that same file, "
+    "you'll see it initializes the clock source from the host environment, "
+    "which means the TTL granularity depends on the underlying WASM runtime. "
+    "The test suite in `tests/scope/lease_test.rs` covers the renewal edge "
+    "cases, including concurrent renewals and clock-skew tolerance. "
     "Are you interested in contributing to the cross-scope protocol design?"
 )
 
@@ -99,6 +104,7 @@ def _open_test_db():
     """
     db_path = os.path.join(_TMP, f"test-{os.getpid()}-{time.time_ns()}.sqlite3")
     os.environ["DB_PATH"] = db_path
+    db.DB_PATH = db_path  # update the module-level constant so open_db() uses the new path
     conn = db.open_db()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS discussion_replies (
@@ -649,6 +655,78 @@ class TestIntervalGating(unittest.TestCase):
             self.assertEqual(replies, 0)
         finally:
             discussion_responder.RUN_INTERVAL_SECONDS = orig_interval
+            conn.close()
+
+
+class TestGqlArgValidation(unittest.TestCase):
+    """Test that GraphQL arguments are validated to prevent injection."""
+
+    def test_safe_owner_name_accepted(self):
+        # Should not raise
+        discussion_responder._validate_gql_arg("WasmAgent", "owner")
+        discussion_responder._validate_gql_arg("wasmagent", "owner")
+        discussion_responder._validate_gql_arg("my-org.example", "owner")
+
+    def test_empty_value_rejected(self):
+        with self.assertRaises(ValueError):
+            discussion_responder._validate_gql_arg("", "owner")
+
+    def test_quote_injection_rejected(self):
+        with self.assertRaises(ValueError):
+            discussion_responder._validate_gql_arg('foo")}}', "name")
+        with self.assertRaises(ValueError):
+            discussion_responder._validate_gql_arg('a"b', "name")
+
+    def test_brace_injection_rejected(self):
+        with self.assertRaises(ValueError):
+            discussion_responder._validate_gql_arg("foo}}", "name")
+
+    def test_special_characters_rejected(self):
+        for bad in ["foo bar", "foo\nbar", "foo;drop", "foo<script>"]:
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                discussion_responder._validate_gql_arg(bad, "name")
+
+
+class TestWordCountGuardrail(unittest.TestCase):
+    """Test that the word count guardrail enforces the 100-word minimum."""
+
+    @patch.object(discussion_responder, "call_ai")
+    @patch.object(discussion_responder, "fetch_discussion_comments")
+    @patch.object(discussion_responder, "_discussion_comment_count", return_value=3)
+    @patch.object(discussion_responder, "fetch_open_discussions")
+    @patch.object(discussion_responder, "build_org_coherence_context", return_value=SAMPLE_ORG_CONTEXT)
+    @patch.object(discussion_responder, "is_org_member", return_value=False)
+    @patch.object(discussion_responder, "_fetch_claims", return_value="claims: none")
+    def test_short_reply_rejected(
+        self, mock_claims, mock_member, mock_org_ctx,
+        mock_fetch_discs, mock_comment_count, mock_fetch_comments,
+        mock_ai,
+    ):
+        """Replies under 100 words must not be posted."""
+        # 60 words — below the 100-word minimum
+        short_reply = " ".join(["word"] * 60)
+        mock_ai.return_value = short_reply
+        mock_fetch_discs.return_value = [
+            {"number": 1, "title": "Test", "body": "Test body."},
+        ]
+        mock_fetch_comments.return_value = [
+            {
+                "id": "C_1",
+                "databaseId": 100,
+                "author": {"login": "externaluser"},
+                "body": "Question",
+                "created_at": "2025-01-01T00:00:00Z",
+                "isAnswer": False,
+            },
+        ]
+
+        conn = _open_test_db()
+        try:
+            replies = discussion_responder.run_discussion_responder(conn)
+            self.assertEqual(replies, 0)
+            rows = conn.execute("SELECT COUNT(*) as cnt FROM discussion_replies").fetchone()
+            self.assertEqual(rows["cnt"], 0)
+        finally:
             conn.close()
 
 

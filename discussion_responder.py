@@ -85,6 +85,26 @@ _last_run_time: float = 0.0
 # ---------------------------------------------------------------------------
 
 
+# GraphQL string argument validation — only allow characters that GitHub
+# permits in org/user names and repo names (alphanumeric, hyphen, dot,
+# underscore).  This prevents breakout from interpolated GraphQL literals.
+_GQL_SAFE_IDENT = re.compile(r'^[a-zA-Z0-9._-]+$')
+
+
+def _validate_gql_arg(value: str, arg_name: str) -> None:
+    """Validate a value that will be interpolated into a GraphQL query.
+
+    Raises ``ValueError`` if *value* contains characters that could break
+    out of a GraphQL string literal or identifier.
+    """
+    if not value:
+        raise ValueError(f"Empty {arg_name}")
+    if not _GQL_SAFE_IDENT.match(value):
+        raise ValueError(
+            f"Invalid {arg_name}: contains unsafe characters for GraphQL interpolation"
+        )
+
+
 def _gh(args: list[str]) -> str | None:
     """Thin gh CLI wrapper with token injection."""
     env = os.environ.copy()
@@ -200,6 +220,8 @@ def fetch_discussion_comments(repo: str, discussion_number: int) -> list[dict]:
     # Get comments via the GraphQL endpoint for discussions
     # Discussions use GraphQL — we use gh api graphql
     owner, name = repo.split("/", 1) if "/" in repo else (repo, "")
+    _validate_gql_arg(owner, "owner")
+    _validate_gql_arg(name, "name")
     comments_out = _gh([
         "api", "graphql",
         "-f", f"query={{repository(owner:\"{owner}\",name:\"{name}\"){{"
@@ -408,6 +430,8 @@ def _post_discussion_comment(
 def _get_discussion_node_id(repo: str, discussion_number: int) -> str | None:
     """Get the GraphQL node ID for a discussion."""
     owner, name = repo.split("/", 1) if "/" in repo else (repo, "")
+    _validate_gql_arg(owner, "owner")
+    _validate_gql_arg(name, "name")
     out = _gh([
         "api", "graphql",
         "-f", f"query={{repository(owner:\"{owner}\",name:\"{name}\"){{"
@@ -562,8 +586,8 @@ def run_discussion_responder(conn: sqlite3.Connection) -> int:
 
                 # Validate length (100-300 words)
                 word_count = len(reply_text.split())
-                if word_count < 50:
-                    log.warning("Reply too short (%d words), skipping", word_count)
+                if word_count < 100:
+                    log.warning("Reply too short (%d words, minimum 100), skipping", word_count)
                     continue
 
                 # Post reply
