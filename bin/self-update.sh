@@ -48,6 +48,7 @@ ALERT_REPO="${SELF_UPDATE_ALERT_REPO:-telleroutlook/claude-bot}"
 SNAPSHOT_KEEP="${SELF_UPDATE_SNAPSHOT_KEEP:-5}"
 ANTIFLAP_SEC="${SELF_UPDATE_ANTIFLAP_SEC:-600}"      # 10 minutes
 STALL_FORCE_SEC="${SELF_UPDATE_STALL_FORCE_SEC:-3600}"  # 1 hour: force-deploy after this many seconds of consecutive gate blocks
+URGENT_FLAG="${SELF_UPDATE_URGENT_FLAG:-$LOG_DIR/self-update.urgent}"  # touch this file to bypass soft gates immediately
 RESTART_WAIT="${SELF_UPDATE_RESTART_WAIT:-30}"
 LOW_PRIORITY_CEIL="${SELF_UPDATE_LOW_PRIORITY_CEIL:-50}"   # priority < this is "low"
 
@@ -221,6 +222,24 @@ check_gate_force() {
 
     log "GATE FORCE OK: hard gates pass — forcing deploy after stall"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# Urgent self-update flag (issue #108)
+# ---------------------------------------------------------------------------
+# An operator (or automated process) can touch $URGENT_FLAG to signal that a
+# self-update should be deployed on the very next cycle, bypassing all "soft"
+# gates (low-priority pending jobs, provider status, anti-flap cooldown).
+# Hard safety gates (no running jobs, no active self-edit locks, DB must be
+# queryable) are still enforced — nothing can override those.
+
+check_urgent_flag() {
+    # Returns 0 if the urgent flag file exists, 1 otherwise.
+    [ -f "$URGENT_FLAG" ]
+}
+
+clear_urgent_flag() {
+    rm -f "$URGENT_FLAG"
 }
 
 # ---------------------------------------------------------------------------
@@ -507,7 +526,17 @@ main() {
     log "UPDATE AVAILABLE: local=$local_head remote=$remote_head"
 
     # --- Step 3: deploy gate -----------------------------------------------
-    if ! check_gate; then
+    # Check for urgent flag first — if set, bypass soft gates immediately
+    # (hard safety gates still enforced via check_gate_force).
+    if check_urgent_flag; then
+        log "URGENT: urgent self-update flag detected — bypassing soft gates"
+        if check_gate_force; then
+            log "URGENT FORCE: proceeding with forced deploy (urgent flag)"
+        else
+            log "URGENT: force deploy blocked by hard gates — will retry next cycle"
+            return 0
+        fi
+    elif ! check_gate; then
         # Record the start of a consecutive gate-skip streak.
         record_gate_skip
         local dur
@@ -598,6 +627,8 @@ main() {
     # --- Step 5: record success --------------------------------------------
     date +%s > "$STATE_FILE"
     printf '%s' "$pulled_head" > "$DEPLOYED_HEAD_FILE"
+    # Clear the urgent flag (if set) now that the deploy succeeded.
+    clear_urgent_flag
     # Clear stale failure-dedup markers.
     find "$LOG_DIR" -name 'failed-issue.*' -mtime +14 -delete 2>/dev/null || true
     log "SUCCESS: deployed $pulled_head; all monitored services active"
