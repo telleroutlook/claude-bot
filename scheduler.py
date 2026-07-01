@@ -1490,6 +1490,34 @@ def recover_rate_limit_paused_jobs(conn: sqlite3.Connection):
     conn.commit()
     log.info("Recovered %d rate_limit_paused job(s) to pending", len(rows))
 
+    # Codex immediate recovery: if Codex fallback is configured and GLM is
+    # still rate-limited, recover ALL remaining rate_limit_paused jobs
+    # immediately so Codex can pick them up without waiting for next_retry_at.
+    import os
+    from pathlib import Path
+    codex_auth = Path("~/.codex/auth.json").expanduser()
+    fallback = os.environ.get("FALLBACK_PROVIDER", "")
+    if fallback == "codex" and codex_auth.exists():
+        provider_row = conn.execute(
+            "SELECT status FROM provider_account_state WHERE provider='zai-glm'",
+        ).fetchone()
+        if provider_row and provider_row["status"] == "rate_limited":
+            codex_rows = conn.execute(
+                "SELECT id FROM jobs WHERE state='rate_limit_paused'"
+            ).fetchall()
+            if codex_rows:
+                conn.execute(
+                    "UPDATE jobs SET state='pending', stage='rate_limit_recovered_codex',"
+                    " next_retry_at=NULL, lease_owner=NULL, lease_expires_at=NULL,"
+                    " updated_at=CURRENT_TIMESTAMP WHERE state='rate_limit_paused'"
+                )
+                conn.commit()
+                log.info(
+                    "Codex fallback active — immediately recovered %d rate_limit_paused '"
+                    "job(s) to pending (skipping paused_until)",
+                    len(codex_rows),
+                )
+
 
 # ---------------------------------------------------------------------------
 # Main loop
