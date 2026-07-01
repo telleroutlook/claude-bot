@@ -562,6 +562,138 @@ def assign_priorities(conn: sqlite3.Connection, new_jobs: list[dict]):
 
 
 # ---------------------------------------------------------------------------
+# Dynamic priority scoring (issue #101)
+# ---------------------------------------------------------------------------
+
+# Tuning knobs — all configurable via environment variables.
+_DYN_AGE_WEIGHT = float(os.environ.get("DYN_AGE_WEIGHT", "1.0"))
+_DYN_AGE_CAP = int(os.environ.get("DYN_AGE_CAP", "20"))
+_DYN_AGE_GRACE_HOURS = float(os.environ.get("DYN_AGE_GRACE_HOURS", "1.0"))
+_DYN_RETRY_WEIGHT = float(os.environ.get("DYN_RETRY_WEIGHT", "2.0"))
+_DYN_RETRY_CAP = int(os.environ.get("DYN_RETRY_CAP", "10"))
+_DYN_BLOCKER_WEIGHT = float(os.environ.get("DYN_BLOCKER_WEIGHT", "3.0"))
+_DYN_BLOCKER_CAP = int(os.environ.get("DYN_BLOCKER_CAP", "15"))
+
+
+def _compute_dynamic_priority(
+    base_priority: int,
+    created_at: str,
+    retry_count: int,
+    ci_retry_count: int,
+    review_retry_count: int,
+    pending_dependents: int,
+) -> tuple[int, str]:
+    """Return (dynamic_priority, reason) for a single active job.
+
+    Scoring model (lower number = higher priority):
+      - Age boost:  long-waiting jobs rise (anti-starvation).
+      - Retry penalty: repeatedly-failing jobs sink.
+      - Blocking bonus: jobs that unblock others rise.
+
+    Returns the clamped 1-100 dynamic priority and a human-readable reason.
+    """
+    parts: list[str] = []
+
+    # --- age boost (anti-starvation) ---
+    try:
+        created_ts = time.mktime(time.strptime(created_at, "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, TypeError, OSError):
+        created_ts = time.time()  # treat as brand-new if unparseable
+    age_hours = (time.time() - created_ts) / 3600.0
+    effective_age = max(0.0, age_hours - _DYN_AGE_GRACE_HOURS)
+    age_boost = min(_DYN_AGE_CAP, int(effective_age * _DYN_AGE_WEIGHT))
+    if age_boost > 0:
+        parts.append(f"age={age_hours:.1f}h(-{age_boost})")
+
+    # --- retry penalty ---
+    total_retries = retry_count + ci_retry_count + review_retry_count
+    retry_penalty = min(_DYN_RETRY_CAP, int(total_retries * _DYN_RETRY_WEIGHT))
+    if retry_penalty > 0:
+        parts.append(f"retries={total_retries}(+{retry_penalty})")
+
+    # --- blocking bonus ---
+    blocking_bonus = min(_DYN_BLOCKER_CAP, int(pending_dependents * _DYN_BLOCKER_WEIGHT))
+    if blocking_bonus > 0:
+        parts.append(f"blocks={pending_dependents}(-{blocking_bonus})")
+
+    dynamic = max(1, min(100, base_priority - age_boost + retry_penalty - blocking_bonus))
+
+    reason = "dynamic: " + ", ".join(parts) if parts else "dynamic: no adjustment"
+    return dynamic, reason
+
+
+def recalculate_dynamic_priorities(conn: sqlite3.Connection) -> int:
+    """Recompute ``dynamic_priority`` for every active job.
+
+    Returns the number of jobs whose dynamic priority changed (or were
+    written for the first time).
+
+    The function is safe to call every scheduler tick — it is a lightweight
+    SQL-heavy computation with no AI calls.
+    """
+    # Fetch all active jobs with the data needed for scoring.
+    rows = conn.execute("""
+        SELECT id, priority, created_at,
+               retry_count, ci_retry_count, review_retry_count,
+               depends_on_jobs
+        FROM jobs
+        WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
+    """).fetchall()
+
+    if not rows:
+        return 0
+
+    # Build a lookup: job_id → count of pending jobs that depend on it.
+    # (A job's depends_on_jobs is a JSON array of job IDs it depends *on*,
+    #  so we invert the relationship here.)
+    blocker_count: dict[int, int] = {}
+    active_ids = {r["id"] for r in rows}
+    for r in rows:
+        try:
+            deps = json.loads(r["depends_on_jobs"] or "[]")
+        except (json.JSONDecodeError, TypeError):
+            deps = []
+        for dep_id in deps:
+            if dep_id in active_ids:
+                blocker_count[dep_id] = blocker_count.get(dep_id, 0) + 1
+
+    changed = 0
+    for r in rows:
+        job_id = r["id"]
+        base = r["priority"]
+        created = r["created_at"] or ""
+        pending_deps = blocker_count.get(job_id, 0)
+
+        dynamic, reason = _compute_dynamic_priority(
+            base_priority=base,
+            created_at=created,
+            retry_count=r["retry_count"],
+            ci_retry_count=r["ci_retry_count"],
+            review_retry_count=r["review_retry_count"],
+            pending_dependents=pending_deps,
+        )
+
+        # Check if the value actually changed to avoid needless writes.
+        existing = conn.execute(
+            "SELECT dynamic_priority FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if existing is not None and existing["dynamic_priority"] == dynamic:
+            continue
+
+        conn.execute(
+            "UPDATE jobs SET dynamic_priority=?, dynamic_priority_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (dynamic, reason, job_id),
+        )
+        changed += 1
+
+    if changed:
+        conn.commit()
+        log.info("Dynamic priority: updated %d job(s)", changed)
+
+    return changed
+
+
+# ---------------------------------------------------------------------------
 # External contributor discussion flow
 # ---------------------------------------------------------------------------
 
@@ -1517,21 +1649,31 @@ def scheduler_loop():
             """)
             conn.commit()
 
+            # Dynamic priority scoring (issue #101) — recalculate every cycle
+            try:
+                recalculate_dynamic_priorities(conn)
+            except Exception:
+                log.exception("Dynamic priority recalculation error")
+
             # Log execution queue with dependency info
             queue = conn.execute("""
-                SELECT repo, issue_number, priority, priority_reason, title, depends_on_jobs
+                SELECT repo, issue_number, priority, dynamic_priority, priority_reason,
+                       dynamic_priority_reason, title, depends_on_jobs
                 FROM jobs
                 WHERE state IN ('pending','fixing','remote_ci_failed','review_failed')
-                ORDER BY priority ASC, created_at ASC LIMIT 10
+                ORDER BY COALESCE(dynamic_priority, priority) ASC, created_at ASC LIMIT 10
             """).fetchall()
             if queue:
                 log.info("Execution queue (%d job(s)):", len(queue))
                 for i, row in enumerate(queue, 1):
                     deps = json.loads(row["depends_on_jobs"] or "[]")
                     dep_str = f" [blocks={deps}]" if deps else ""
-                    log.info("  %d. [p=%d] %s#%d%s %r — %s",
-                             i, row["priority"], row["repo"], row["issue_number"],
-                             dep_str, row["title"][:40], row["priority_reason"])
+                    eff_p = row["dynamic_priority"] if row["dynamic_priority"] is not None else row["priority"]
+                    log.info("  %d. [p=%d→%d] %s#%d%s %r — %s",
+                             i, row["priority"], eff_p,
+                             row["repo"], row["issue_number"],
+                             dep_str, row["title"][:40],
+                             row["dynamic_priority_reason"] or row["priority_reason"])
 
             # Log pending external discussions
             ext = conn.execute("""

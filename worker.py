@@ -1453,7 +1453,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
               AND repo IN ({placeholders})
               AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
               AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
-            ORDER BY priority ASC, created_at ASC
+            ORDER BY COALESCE(dynamic_priority, priority) ASC, created_at ASC
             LIMIT 1
         """, executable_repos).fetchone()
 
@@ -1493,7 +1493,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                         WHERE dep.id IN (SELECT value FROM json_each(jobs.depends_on_jobs))
                         AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked')
                       )
-                    ORDER BY priority ASC, created_at ASC LIMIT 1
+                    ORDER BY COALESCE(dynamic_priority, priority) ASC, created_at ASC LIMIT 1
                 """, other_repos).fetchone()
                 if alt_row:
                     row = alt_row
@@ -1526,7 +1526,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                       AND id != ?
                       AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
                       AND (lease_expires_at IS NULL OR lease_expires_at < datetime('now'))
-                    ORDER BY priority ASC, created_at ASC
+                    ORDER BY COALESCE(dynamic_priority, priority) ASC, created_at ASC
                     LIMIT 1
                 """, (row["id"],)).fetchone()
                 if not row:
