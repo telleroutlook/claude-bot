@@ -50,8 +50,6 @@ from db import (
     get_executable_repos as _get_executable_repos,
     assert_preflight_ok as _assert_preflight_ok,
     record_repair as _record_repair,
-    isolated_db_path_for_worktree,
-    cleanup_isolated_db,
 )
 from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
@@ -80,6 +78,7 @@ from claude_ops import (
     run_claude as _run_claude, run_ai_review, run_local_tests, truncate_log,
     diagnose_failure, post_failure_comment, effort_for_job,
     JOB_HARD_TIMEOUT_SECS,
+    isolated_db_path_for_worktree, cleanup_isolated_db,
 )
 from self_edit import (
     is_self_edit_repo, engage as engage_self_edit, release as release_self_edit,
