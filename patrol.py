@@ -30,6 +30,11 @@ from pathlib import Path
 import yaml
 
 from db import assert_preflight_ok as _assert_preflight_ok
+from model_registry import (
+    DEFAULT_AI_MODEL,
+    ORG_COHERENCE_MODEL_ALIAS,
+    CROSS_REPO_DEPS_MODEL_ALIAS,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -79,8 +84,8 @@ ORG_COHERENCE_STATE_KEY = "org_coherence"
 ORG_COHERENCE_COOLDOWN_HOURS = int(os.environ.get("ORG_COHERENCE_COOLDOWN_HOURS", "1"))
 ORG_COHERENCE_MAX_ISSUES = int(os.environ.get("ORG_COHERENCE_MAX_ISSUES", "3"))
 # Opus — sonnet misses subtle cross-repo gaps. This is the model string sent to
-# the provider API (matches scheduler.model_for_tier("hard")).
-ORG_COHERENCE_MODEL = os.environ.get("ORG_COHERENCE_MODEL", "opus")
+# the provider API (matches model_registry.MODEL_CONFIGS["hard"]).
+ORG_COHERENCE_MODEL = ORG_COHERENCE_MODEL_ALIAS
 ORG_COHERENCE_ORG = os.environ.get("ORG_COHERENCE_ORG", "WasmAgent")
 
 # ---------------------------------------------------------------------------
@@ -94,7 +99,7 @@ ORG_COHERENCE_ORG = os.environ.get("ORG_COHERENCE_ORG", "WasmAgent")
 CROSS_REPO_DEPS_STATE_KEY = "cross_repo_deps"
 CROSS_REPO_DEPS_COOLDOWN_HOURS = int(os.environ.get("CROSS_REPO_DEPS_COOLDOWN_HOURS", "4"))
 CROSS_REPO_DEPS_MAX_ISSUES = int(os.environ.get("CROSS_REPO_DEPS_MAX_ISSUES", "3"))
-CROSS_REPO_DEPS_MODEL = os.environ.get("CROSS_REPO_DEPS_MODEL", "opus")
+CROSS_REPO_DEPS_MODEL = CROSS_REPO_DEPS_MODEL_ALIAS
 # Max open issues to fetch per repo when scanning for cross-repo dependencies.
 CROSS_REPO_DEPS_ISSUE_LIMIT = int(os.environ.get("CROSS_REPO_DEPS_ISSUE_LIMIT", "20"))
 
@@ -369,8 +374,8 @@ def _sanitize_for_prompt(text: str, max_len: int = 500) -> str:
     return text[:max_len]
 
 
-def call_ai(prompt: str, max_tokens: int = 2048, model: str = "glm-5.2") -> str | None:
-    """Call the provider. ``model`` defaults to glm-5.2 (per-repo patrols).
+def call_ai(prompt: str, max_tokens: int = 2048, model: str = DEFAULT_AI_MODEL) -> str | None:
+    """Call the provider. ``model`` defaults to DEFAULT_AI_MODEL (per-repo patrols).
 
     Pass ``model=ORG_COHERENCE_MODEL`` (opus) for the cross-repo coherence
     patrol — it needs the higher-capability model to reason across repos.

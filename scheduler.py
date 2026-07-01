@@ -21,6 +21,7 @@ from pathlib import Path
 import yaml
 
 from db import open_db, DB_PATH, assert_preflight_ok as _assert_preflight_ok, record_repair
+from model_registry import model_for_tier, DEFAULT_AI_MODEL
 
 logging.basicConfig(
     level=logging.INFO,
@@ -257,20 +258,13 @@ def determine_tiers(labels: set[str], repo_cfg: dict) -> tuple[str, str, bool]:
     return model_tier, review_tier, automerge
 
 
-def model_for_tier(model_tier: str) -> tuple[str, str]:
-    if model_tier == "hard":
-        return "opus", "glm-5.2[1m]"
-    if model_tier == "docs":
-        return "haiku", "glm-4.7"
-    return "sonnet", "glm-4.7"
-
 
 # ---------------------------------------------------------------------------
 # AI helpers (shared by scoring + discussion evaluation)
 # ---------------------------------------------------------------------------
 
-def call_ai(prompt: str, max_tokens: int = 1024, model: str = "glm-5.2") -> str | None:
-    """Call Z.AI directly. Uses glm-5.2 by default for all planning/analysis tasks."""
+def call_ai(prompt: str, max_tokens: int = 1024, model: str = DEFAULT_AI_MODEL) -> str | None:
+    """Call Z.AI directly. Uses DEFAULT_AI_MODEL for all planning/analysis tasks."""
     if not ANTHROPIC_AUTH_TOKEN:
         return None
     try:

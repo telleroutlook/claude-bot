@@ -56,6 +56,10 @@ from provider import (
     repo_circuit_open, record_repo_failure, record_repo_success,
     select_provider_for_claim,
 )
+from model_registry import (
+    ESCALATION_MODEL_ALIAS, ESCALATION_EFFECTIVE_MODEL,
+    HIGH_PEAK_FALLBACK_MODEL,
+)
 # Watchdog self-fix feedback loop (issue #7): record error events so the
 # watchdog can detect crash loops / worktree failures / systemic errors.
 try:
@@ -769,20 +773,19 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row, provider: str | None
     log.info("branch=%s worktree=%s", branch, worktree_path)
     log.debug("body=\n%s", body[:2000])
 
-    # Model escalation: use glm-5.2 (opus) after 2 failures, or for hard/deep tasks
+    # Model escalation: use opus after 2 failures, or for hard/deep tasks
     base_alias = job["model_alias"]
     if model_tier == "hard" or review_tier == "deep" or retry_count >= 2:
-        model_alias = "opus"   # → glm-5.2 via settings.json mapping
+        model_alias = ESCALATION_MODEL_ALIAS   # opus
         if retry_count >= 2:
-            log.info("Escalating to opus (glm-5.2) after %d retries", retry_count)
+            log.info("Escalating to opus (%s) after %d retries", ESCALATION_EFFECTIVE_MODEL, retry_count)
     else:
         model_alias = base_alias  # sonnet → glm-5-turbo
 
     # Peak downgrade: use lighter model during high-peak window to avoid 429s
     if is_high_peak() and model_tier == "hard":
-        fallback = os.environ.get("HIGH_PEAK_FALLBACK_MODEL", "glm-5-turbo")
-        log.info("High-peak: downgrading job %d from %s to %s", job_id, model_alias, fallback)
-        model_alias = fallback
+        log.info("High-peak: downgrading job %d from %s to %s", job_id, model_alias, HIGH_PEAK_FALLBACK_MODEL)
+        model_alias = HIGH_PEAK_FALLBACK_MODEL
 
     effort = effort_for_job(model_tier, review_tier)
     enable_ultracode = (
