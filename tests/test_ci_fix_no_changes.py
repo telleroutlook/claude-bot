@@ -127,6 +127,7 @@ _BASE_PATCHES = [
     ("worker.is_issue_still_open", {"return_value": True}),
     ("worker.create_or_update_pr", {"return_value": "99"}),
     ("worker.get_pr_head_sha", {"return_value": "abc123"}),
+    ("worker.wait_for_ci", {"return_value": False}),
     ("worker.get_failed_ci_logs", {"return_value": ""}),
     ("worker.run_ai_review", {"return_value": ({"approved": True, "summary": "ok"}, False)}),
     ("worker.post_ai_review_status", {}),
@@ -174,19 +175,24 @@ class TestCiFixNoChangesGracefulExit(unittest.TestCase):
             call_count = _setup_patches(stack, behavior)
             conn = _create_db_with_job()
             job = conn.execute("SELECT * FROM jobs WHERE id=1").fetchone()
-            try:
-                worker.execute_job(conn, job)
-            except RuntimeError as e:
-                if "No changes staged" in str(e):
-                    self.fail(
-                        "RuntimeError('No changes staged') should have been caught "
-                        "in the CI-fix loop, not propagated"
-                    )
-            finally:
-                conn.close()
+            with self.assertLogs("worker", level="INFO") as logs:
+                try:
+                    worker.execute_job(conn, job)
+                except RuntimeError as e:
+                    if "No changes staged" in str(e):
+                        self.fail(
+                            "RuntimeError('No changes staged') should have been caught "
+                            "in the CI-fix loop, not propagated"
+                        )
+                finally:
+                    row = conn.execute("SELECT state, stage FROM jobs WHERE id=1").fetchone()
+                    conn.close()
 
         self.assertGreaterEqual(call_count[0], 2,
             "commit_and_push should have been called at least twice (step 4 + CI-fix)")
+        self.assertEqual(row["state"], "blocked")
+        self.assertEqual(row["stage"], "ci_fix_no_changes")
+        self.assertIn("no changes staged", "\n".join(logs.output))
 
     def test_breaks_when_commit_and_push_returns_false(self):
         """commit_and_push returning False in CI-fix loop breaks cleanly."""

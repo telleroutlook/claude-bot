@@ -1262,7 +1262,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row, provider: str | None
             else:
                 raise
         if not ok:
-            log.warning("CI fix attempt %d produced no changes — resolving job gracefully", remote_ci_retries)
+            log.info("CI fix attempt %d produced no changes — resolving job gracefully", remote_ci_retries)
             gh(["pr", "comment", str(pr_number), "--repo", repo,
                 "--body",
                 (f"🤖 CI fix attempt {remote_ci_retries} produced no code changes. "
