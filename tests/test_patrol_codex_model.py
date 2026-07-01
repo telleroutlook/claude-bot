@@ -218,7 +218,8 @@ class TestPatrolFunctionsUseConfigurableModels(unittest.TestCase):
     def test_code_review_uses_patrol_model(self):
         """patrol_code_review passes PATROL_CODE_REVIEW_MODEL to call_ai."""
         repo_cfg = {"repo": "test/repo", "id": "repo-id"}
-        with self._mock_call_ai()[0] as _, recorded:
+        patcher, recorded = self._mock_call_ai()
+        with patcher:
             with mock.patch("patrol.get_recent_merged_prs", return_value=[]), \
                  mock.patch("patrol.get_repo_file_tree", return_value="file1.py\nfile2.py"), \
                  mock.patch.object(patrol.Path, "exists", return_value=False):
@@ -230,8 +231,14 @@ class TestPatrolFunctionsUseConfigurableModels(unittest.TestCase):
     def test_research_uses_patrol_model(self):
         """patrol_research passes PATROL_RESEARCH_MODEL to call_ai."""
         repo_cfg = {"repo": "test/repo", "id": "repo-id"}
-        with self._mock_call_ai()[0] as _, recorded:
-            with mock.patch("subprocess.run", return_value=mock.Mock(stdout="", returncode=0)), \
+        patcher, recorded = self._mock_call_ai()
+        npm_outdated = json.dumps({"lodash": {
+            "current": "4.17.0", "wanted": "4.17.21", "latest": "4.17.21"
+        }}).encode()
+        with patcher:
+            with mock.patch("subprocess.run", return_value=mock.Mock(
+                stdout=npm_outdated.decode(), returncode=0,
+            )), \
                  mock.patch("patrol.gh", return_value=None), \
                  mock.patch.object(patrol.Path, "exists", return_value=False):
                 patrol.patrol_research(repo_cfg, "/tmp/repo")
@@ -242,7 +249,8 @@ class TestPatrolFunctionsUseConfigurableModels(unittest.TestCase):
     def test_iteration_uses_patrol_model(self):
         """patrol_iteration passes PATROL_ITERATION_MODEL to call_ai."""
         repo_cfg = {"repo": "test/repo", "id": "repo-id"}
-        with self._mock_call_ai()[0] as _, recorded:
+        patcher, recorded = self._mock_call_ai()
+        with patcher:
             with mock.patch("patrol.get_recent_merged_prs", return_value=[
                 {"number": 1, "title": "PR 1", "mergedAt": "2025-01-01", "body": "desc"}
             ]), \
@@ -257,7 +265,8 @@ class TestPatrolFunctionsUseConfigurableModels(unittest.TestCase):
         conn = mock.Mock()
         conn.execute.return_value.fetchone.return_value = None
         repos = [{"repo": "WasmAgent/repo1"}]
-        with self._mock_call_ai()[0] as _, recorded:
+        patcher, recorded = self._mock_call_ai()
+        with patcher:
             with mock.patch("patrol.fetch_org_repo_list", return_value=[]), \
                  mock.patch("patrol.fetch_org_profile_readme", return_value=""), \
                  mock.patch("patrol._org_coherence_remaining_cooldown", return_value=0):
@@ -271,7 +280,8 @@ class TestPatrolFunctionsUseConfigurableModels(unittest.TestCase):
         conn = mock.Mock()
         conn.execute.return_value.fetchone.return_value = None
         repos = [{"repo": "WasmAgent/repo1"}]
-        with self._mock_call_ai()[0] as _, recorded:
+        patcher, recorded = self._mock_call_ai()
+        with patcher:
             with mock.patch("patrol.fetch_org_repo_list", return_value=[]), \
                  mock.patch("patrol._cross_repo_deps_remaining_cooldown", return_value=0):
                 patrol.patrol_cross_repo_deps(conn, repos, ai_text="mock ai output")
