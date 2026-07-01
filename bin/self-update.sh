@@ -650,7 +650,7 @@ main() {
 
     # --- Step 4: deploy -----------------------------------------------------
     if [ "$DRY_RUN" = "1" ]; then
-        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, sync migration checksums, run db migrations, then restart: ${RESTART_SERVICES[*]}"
+        log "DRY_RUN: would snapshot $DEPLOY_DIR, merge --ff-only, rsync *.py + bin/ + migrations/, py_compile, run db migrations, sync migration checksums, then restart: ${RESTART_SERVICES[*]}"
         log "=== self-update DRY_RUN end (no changes made) ==="
         return 0
     fi
@@ -689,29 +689,27 @@ main() {
         return 1
     fi
 
-    # 4e. sync migration checksums BEFORE running migrations (issue #194).
-    # When migration files are updated (e.g., comment or formatting changes),
-    # the on-disk checksums no longer match what schema_migrations recorded when
-    # the migration was first applied.  Running sync_migration_checksums first
-    # reconciles the DB with the current files, so that run_migrations sees
-    # matching checksums and skips already-applied migrations instead of raising
-    # MigrationError.  This must run before run_db_migrations: the latter is
-    # strict (raises on mismatch) and would block the entire deploy otherwise,
-    # trapping the bot in a crash loop (issue #194).
-    if ! sync_migration_checksums; then
-        log "DEPLOY FAIL: migration checksum sync failed — rolling back"
-        restore_snapshot || true
-        file_failure_issue "sync_migration_checksums failed" "$remote_head"
-        return 1
-    fi
-
-    # 4f. db migrations — apply BEFORE restarting services so a worker/scheduler
+    # 4e. db migrations — apply BEFORE restarting services so a worker/scheduler
     # never starts against a schema that does not match the new code.
-    # Already-applied migrations are skipped (checksums now match after step 4e).
+    # run_migrations is strict: it raises MigrationError on checksum mismatches
+    # for already-applied migrations, detecting potential tampering or accidental
+    # modification of historical migration files.
     if ! run_db_migrations; then
         log "DEPLOY FAIL: db migrations failed — rolling back"
         restore_snapshot || true
         file_failure_issue "db.run_migrations failed" "$remote_head"
+        return 1
+    fi
+
+    # 4f. sync migration checksums AFTER verifying/applied migrations.
+    # This reconciles recorded checksums with on-disk files for already-applied
+    # versions (e.g., comment or formatting changes).  It runs after
+    # run_db_migrations so that strict checksum validation detects tampering
+    # before any reconciliation occurs.
+    if ! sync_migration_checksums; then
+        log "DEPLOY FAIL: migration checksum sync failed — rolling back"
+        restore_snapshot || true
+        file_failure_issue "sync_migration_checksums failed" "$remote_head"
         return 1
     fi
 
