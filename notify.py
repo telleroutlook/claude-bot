@@ -23,6 +23,7 @@ import logging
 import os
 import time
 import urllib.request
+from threading import Lock
 
 log = logging.getLogger("notify")
 
@@ -33,6 +34,65 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 NOTIFY_WEBHOOK_URL = os.environ.get("NOTIFY_WEBHOOK_URL", "")
+
+# ---------------------------------------------------------------------------
+# Per-channel circuit breaker
+# ---------------------------------------------------------------------------
+
+NOTIFY_CIRCUIT_BREAKER_THRESHOLD = int(os.environ.get("NOTIFY_CIRCUIT_BREAKER_THRESHOLD", "3"))
+NOTIFY_CIRCUIT_BREAKER_COOLDOWN = int(os.environ.get("NOTIFY_CIRCUIT_BREAKER_COOLDOWN", "300"))
+
+# Per-channel state: {channel_name: {"consecutive_failures": int, "paused_until": float|None}}
+_channel_state: dict[str, dict] = {}
+_channel_lock = Lock()
+
+
+def _get_channel_state(channel: str) -> dict:
+    """Get or create state for a channel (thread-safe)."""
+    if channel not in _channel_state:
+        with _channel_lock:
+            if channel not in _channel_state:
+                _channel_state[channel] = {"consecutive_failures": 0, "paused_until": None}
+    return _channel_state[channel]
+
+
+def _channel_is_paused(channel: str) -> bool:
+    """Check if a channel is circuit-broken. Auto-recovers if cooldown expired."""
+    state = _get_channel_state(channel)
+    if state["paused_until"] is None:
+        return False
+    if time.time() >= state["paused_until"]:
+        with _channel_lock:
+            if state["paused_until"] is not None and time.time() >= state["paused_until"]:
+                state["consecutive_failures"] = 0
+                state["paused_until"] = None
+                log.info("Notification channel '%s' recovered after cooldown", channel)
+        return False
+    return True
+
+
+def _record_channel_success(channel: str):
+    """Reset failure counter on successful send."""
+    state = _get_channel_state(channel)
+    with _channel_lock:
+        if state["consecutive_failures"] > 0:
+            state["consecutive_failures"] = 0
+            log.info("Notification channel '%s' failure counter reset after successful send", channel)
+
+
+def _record_channel_failure(channel: str):
+    """Increment failure counter; trip circuit breaker if threshold reached."""
+    state = _get_channel_state(channel)
+    with _channel_lock:
+        state["consecutive_failures"] += 1
+        if (state["consecutive_failures"] >= NOTIFY_CIRCUIT_BREAKER_THRESHOLD
+                and state["paused_until"] is None):
+            state["paused_until"] = time.time() + NOTIFY_CIRCUIT_BREAKER_COOLDOWN
+            log.warning(
+                "Notification channel '%s' circuit breaker OPEN — %d consecutive failures, "
+                "paused for %ds",
+                channel, state["consecutive_failures"], NOTIFY_CIRCUIT_BREAKER_COOLDOWN,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +111,7 @@ def _feishu_sign(timestamp: int, key: str) -> str:
 
 
 def _send_feishu_card(title: str, content: str, color: str = "blue"):
-    """Send a Feishu interactive card message."""
+    """Send a Feishu interactive card message. Caller must check circuit breaker."""
     if not FEISHU_WEBHOOK_URL:
         return
     try:
@@ -87,12 +147,14 @@ def _send_feishu_card(title: str, content: str, color: str = "blue"):
             body = json.loads(resp.read())
             if body.get("StatusCode", 0) != 0 and body.get("code", 0) != 0:
                 log.debug("Feishu returned error: %s", body)
+        _record_channel_success("feishu")
     except Exception as e:
-        log.debug("Feishu notification failed: %s", e)
+        log.warning("Feishu notification failed: %s", e)
+        _record_channel_failure("feishu")
 
 
 def _send_feishu_text(text: str):
-    """Send a plain text Feishu message (fallback)."""
+    """Send a plain text Feishu message (fallback). Caller must check circuit breaker."""
     if not FEISHU_WEBHOOK_URL:
         return
     try:
@@ -109,8 +171,10 @@ def _send_feishu_text(text: str):
         )
         with urllib.request.urlopen(req, timeout=10):
             pass
+        _record_channel_success("feishu")
     except Exception as e:
-        log.debug("Feishu text notification failed: %s", e)
+        log.warning("Feishu text notification failed: %s", e)
+        _record_channel_failure("feishu")
 
 
 # ---------------------------------------------------------------------------
@@ -135,8 +199,10 @@ def _send_telegram(text: str):
         )
         with urllib.request.urlopen(req, timeout=10):
             pass
+        _record_channel_success("telegram")
     except Exception as e:
-        log.debug("Telegram notification failed: %s", e)
+        log.warning("Telegram notification failed: %s", e)
+        _record_channel_failure("telegram")
 
 
 # ---------------------------------------------------------------------------
@@ -155,8 +221,10 @@ def _send_webhook(text: str):
         )
         with urllib.request.urlopen(req, timeout=10):
             pass
+        _record_channel_success("webhook")
     except Exception as e:
-        log.debug("Webhook notification failed: %s", e)
+        log.warning("Webhook notification failed: %s", e)
+        _record_channel_failure("webhook")
 
 
 # ---------------------------------------------------------------------------
@@ -167,15 +235,26 @@ def _any_configured() -> bool:
     return bool(FEISHU_WEBHOOK_URL or TELEGRAM_BOT_TOKEN or NOTIFY_WEBHOOK_URL)
 
 
+def _any_channel_available() -> bool:
+    """Check if at least one configured channel is not circuit-broken."""
+    if FEISHU_WEBHOOK_URL and not _channel_is_paused("feishu"):
+        return True
+    if TELEGRAM_BOT_TOKEN and not _channel_is_paused("telegram"):
+        return True
+    if NOTIFY_WEBHOOK_URL and not _channel_is_paused("webhook"):
+        return True
+    return False
+
+
 def notify(text: str, feishu_title: str = "Claude Bot", feishu_color: str = "blue"):
-    """Send notification to all configured channels."""
+    """Send notification to all configured channels that are not circuit-broken."""
     if not _any_configured():
         return
-    if FEISHU_WEBHOOK_URL:
+    if FEISHU_WEBHOOK_URL and not _channel_is_paused("feishu"):
         _send_feishu_card(feishu_title, text, feishu_color)
-    if TELEGRAM_BOT_TOKEN:
+    if TELEGRAM_BOT_TOKEN and not _channel_is_paused("telegram"):
         _send_telegram(text)
-    if NOTIFY_WEBHOOK_URL:
+    if NOTIFY_WEBHOOK_URL and not _channel_is_paused("webhook"):
         _send_webhook(text)
 
 
