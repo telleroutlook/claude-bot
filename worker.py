@@ -1116,7 +1116,7 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row, provider: str | None
                 provider=provider,
                 use_codex=use_codex,
             )
-            if "RESOLVED" in (judgment_out or "").upper():
+            if "RESOLVED" in str(judgment_out or "").upper():
                 comment = (
                     f"\U0001f916 **Auto-closing** after {consecutive} empty-diff attempt(s): "
                     f"this issue appears to already be resolved in the current codebase. "
