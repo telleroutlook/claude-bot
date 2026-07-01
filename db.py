@@ -462,7 +462,16 @@ def run_migrations(conn, migrations_dir=None) -> None:
         try:
             conn.execute("BEGIN")
             for stmt in _split_sql_statements(sql):
-                conn.execute(stmt)
+                try:
+                    conn.execute(stmt)
+                except sqlite3.OperationalError as e:
+                    if "duplicate column name" in str(e):
+                        log.debug(
+                            "Migration %s: column already exists, skipping: %s",
+                            filename, e,
+                        )
+                        continue
+                    raise
             conn.execute(
                 "INSERT INTO schema_migrations(version, checksum) VALUES (?, ?)",
                 (version, checksum),
