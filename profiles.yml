@@ -1,0 +1,115 @@
+# profiles.yml — deployment profile definitions.
+#
+# Select a profile with:  PROFILE=staging ./deploy.sh
+# Default profile:       production
+#
+# Each profile defines:
+#   - Which systemd services to install and enable
+#   - How many worker instances to run
+#   - Resource limits for worker services
+#   - Base directories and user
+#   - Whether to deploy optional components (sudoers, claude overlay)
+#
+# Any field can be overridden per-profile. Missing fields fall back to
+# the defaults block.
+
+defaults:
+  deploy_base: /srv/claude-bot
+  user: claudebot
+  env_dir: /etc/claude-bot
+  workers: 1
+  worker_cpu_quota: "250%"
+  worker_memory_high: "4G"
+  worker_memory_max: "6G"
+  worker_tasks_max: 300
+  worker_timeout_stop: 3600
+  scheduler_restart_sec: 10
+  scheduler_python_path: ""
+  services:
+    - scheduler
+    - worker
+    - patrol
+    - patrol-timer
+    - watchdog
+    - watchdog-timer
+    - self-update
+    - self-update-timer
+    - status
+    - feishu-bot
+    - webhook
+  deploy_systemd: true
+  deploy_sudoers: true
+  deploy_claude_overlay: true
+  install_python_deps: true
+  enable_self_update_timer: true
+  python_scripts:
+    - scheduler.py
+    - worker.py
+    - patrol.py
+    - provider.py
+    - db.py
+    - git_ops.py
+    - claude_ops.py
+    - self_edit.py
+    - notify.py
+    - watchdog.py
+    - status_server.py
+    - webhook_server.py
+    - feishu_bot.py
+  bin_scripts:
+    - bash-guard.sh
+    - post-ai-review-status.sh
+    - self-update.sh
+    - preflight.sh
+    - watchdog.sh
+
+profiles:
+  production:
+    description: "Full production deployment with all services"
+    workers: 1
+    services:
+      - scheduler
+      - worker
+      - patrol
+      - patrol-timer
+      - watchdog
+      - watchdog-timer
+      - self-update
+      - self-update-timer
+      - status
+      - feishu-bot
+      - webhook
+
+  staging:
+    description: "Staging deployment — scheduler, worker, and status only"
+    deploy_base: /srv/claude-bot-staging
+    env_dir: /etc/claude-bot-staging
+    workers: 1
+    services:
+      - scheduler
+      - worker
+      - status
+    deploy_claude_overlay: false
+    enable_self_update_timer: false
+
+  minimal:
+    description: "Minimal — scheduler + single worker only"
+    workers: 1
+    worker_memory_high: "2G"
+    worker_memory_max: "3G"
+    services:
+      - scheduler
+      - worker
+    deploy_claude_overlay: false
+    enable_self_update_timer: false
+
+  dev:
+    description: "Local development — copy scripts, no systemd"
+    deploy_base: ./dev-deploy
+    env_dir: ./dev-deploy/etc
+    services: []
+    deploy_systemd: false
+    deploy_sudoers: false
+    deploy_claude_overlay: false
+    install_python_deps: false
+    enable_self_update_timer: false
