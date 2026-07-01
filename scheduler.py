@@ -35,6 +35,15 @@ GH_TOKEN = os.environ.get("GH_TOKEN", "")
 ANTHROPIC_AUTH_TOKEN = os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
 ANTHROPIC_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/anthropic")
 
+# Seconds to wait before resuming AI-based deliberation after rate limit recovery.
+# Prevents immediately hammering the provider with scoring/discussion calls
+# the instant the rate limit window expires.
+RATE_LIMIT_DELIBERATION_DELAY = int(os.environ.get("RATE_LIMIT_DELIBERATION_DELAY", "30"))
+
+# Timestamp of the last rate-limit → ok recovery detected by the scheduler.
+# Used to enforce the deliberation delay after recovery.
+_rate_limit_deliberation_time: float = 0.0
+
 # Minimum seconds between re-evaluating the same external discussion
 DISCUSSION_REEVAL_INTERVAL = int(os.environ.get("DISCUSSION_REEVAL_INTERVAL", "21600"))  # 6h
 
@@ -1487,18 +1496,56 @@ def recover_rate_limit_paused_jobs(conn: sqlite3.Connection):
 # ---------------------------------------------------------------------------
 
 def provider_is_rate_limited(conn: sqlite3.Connection) -> bool:
-    """Return True if the provider is currently rate-limited (skip expensive AI calls)."""
+    """
+    Return True if the provider is currently rate-limited (skip expensive AI calls).
+
+    Also returns True during the *deliberation delay* — a configurable cool-down
+    period after the provider recovers from rate limiting.  This prevents the
+    scheduler from immediately hammering the provider with AI scoring / discussion
+    calls the instant the rate-limit window expires.
+    """
+    global _rate_limit_deliberation_time
+
     row = conn.execute("""
         SELECT status, paused_until FROM provider_account_state
         WHERE provider='zai-glm'
     """).fetchone()
     if not row:
         return False
+
+    # Check deliberation delay first — even if the DB says 'ok', we may still
+    # be cooling down from a recent recovery.
+    if _rate_limit_deliberation_time > 0:
+        elapsed = time.time() - _rate_limit_deliberation_time
+        if elapsed < RATE_LIMIT_DELIBERATION_DELAY:
+            log.debug(
+                "Deliberation delay active (%.1fs / %ds remaining) — skipping AI calls",
+                elapsed, RATE_LIMIT_DELIBERATION_DELAY - int(elapsed),
+            )
+            return True
+        # Deliberation delay expired — clear it
+        _rate_limit_deliberation_time = 0.0
+        log.info("Rate limit deliberation delay elapsed — resuming AI operations")
+
     if row["status"] in ("rate_limited", "quota_exhausted"):
         if row["paused_until"]:
             now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
             if row["paused_until"] > now_str:
                 return True
+            # paused_until has expired — recover the provider and start deliberation
+            conn.execute("""
+                UPDATE provider_account_state
+                SET status='ok', effective_concurrency=1, paused_until=NULL,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE provider='zai-glm'
+            """)
+            conn.commit()
+            _rate_limit_deliberation_time = time.time()
+            log.info(
+                "Provider recovered from '%s' — starting deliberation delay (%ds)",
+                row["status"], RATE_LIMIT_DELIBERATION_DELAY,
+            )
+            return True  # Still "rate limited" during deliberation
     return False
 
 
