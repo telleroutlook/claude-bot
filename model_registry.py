@@ -64,8 +64,18 @@ HIGH_PEAK_FALLBACK_MODEL: str = os.environ.get("HIGH_PEAK_FALLBACK_MODEL", "glm-
 #: Model alias for cross-repo org coherence patrol (configurable via env)
 ORG_COHERENCE_MODEL_ALIAS: str = os.environ.get("ORG_COHERENCE_MODEL", "opus")
 
+#: Effective GLM model string for cross-repo org coherence patrol API calls
+ORG_COHERENCE_EFFECTIVE_MODEL: str = os.environ.get(
+    "ORG_COHERENCE_EFFECTIVE_MODEL", ESCALATION_EFFECTIVE_MODEL,
+)
+
 #: Model alias for cross-repo feature dependency patrol (configurable via env)
 CROSS_REPO_DEPS_MODEL_ALIAS: str = os.environ.get("CROSS_REPO_DEPS_MODEL", "opus")
+
+#: Effective GLM model string for cross-repo feature dependency patrol API calls
+CROSS_REPO_DEPS_EFFECTIVE_MODEL: str = os.environ.get(
+    "CROSS_REPO_DEPS_EFFECTIVE_MODEL", ESCALATION_EFFECTIVE_MODEL,
+)
 
 # All recognized tier names
 TIERS: tuple[str, ...] = tuple(MODEL_CONFIGS.keys())
