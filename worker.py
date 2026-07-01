@@ -1131,12 +1131,21 @@ def execute_job(conn: sqlite3.Connection, job: sqlite3.Row):
             ok = commit_and_push(worktree_path, f"{title} (ci-fix-{remote_ci_retries})", issue_number, branch, base_branch)
         except RuntimeError as e:
             if "No changes staged" in str(e):
-                log.info("CI fix attempt %d: no changes staged — exiting retry loop cleanly", remote_ci_retries)
-                break
-            raise
+                log.info("CI fix attempt %d: no changes staged — resolving job gracefully", remote_ci_retries)
+                ok = False
+            else:
+                raise
         if not ok:
-            log.warning("CI fix attempt %d produced no changes — skipping push and breaking retry loop", remote_ci_retries)
-            break
+            log.warning("CI fix attempt %d produced no changes — resolving job gracefully", remote_ci_retries)
+            gh(["pr", "comment", str(pr_number), "--repo", repo,
+                "--body",
+                (f"🤖 CI fix attempt {remote_ci_retries} produced no code changes. "
+                 f"The failing CI issue could not be resolved automatically.\n\n"
+                 f"Manual intervention may be needed.")], check=False)
+            mark_blocked(conn, job_id,
+                         f"CI fix attempt {remote_ci_retries}: no changes produced — unresolvable by bot",
+                         stage="ci_fix_no_changes")
+            return
         head_sha = get_pr_head_sha(repo, pr_number)
         conn.execute("UPDATE jobs SET pr_head_sha=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                      (head_sha, job_id))
