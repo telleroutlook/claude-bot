@@ -250,7 +250,10 @@ def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
 
 
 def _discover_migrations(migrations_dir) -> list[tuple[int, str, Path]]:
-    """Return [(version, filename, path), ...] sorted by version ascending."""
+    """Return [(version, filename, path), ...] sorted by version ascending.
+
+    Raises MigrationError if two or more files share the same version number.
+    """
     d = Path(migrations_dir)
     if not d.is_dir():
         return []
@@ -262,6 +265,17 @@ def _discover_migrations(migrations_dir) -> list[tuple[int, str, Path]]:
         if m:
             found.append((int(m.group(1)), p.name, p))
     found.sort(key=lambda t: t[0])
+    # Detect version collisions so they fail early with a clear message
+    # rather than silently applying one and raising a checksum mismatch on the other.
+    seen: dict[int, str] = {}
+    for version, filename, _path in found:
+        if version in seen:
+            raise MigrationError(
+                f"Migration version collision: version {version} is used by both "
+                f"{seen[version]} and {filename}. Re-number one of them to a "
+                f"unique version."
+            )
+        seen[version] = filename
     return found
 
 
