@@ -362,8 +362,8 @@ run_db_migrations() {
     # service restart). Uses db.run_migrations(): a failed migration raises
     # and we abort + roll back rather than restarting services on top of a
     # half-migrated DB.  Checksum mismatches on already-applied migrations
-    # are non-fatal (warning + checksum update) so that updated file
-    # formatting/comments do not block deployments.
+    # are reconciled explicitly so that updated file formatting/comments do
+    # not block deployments.
     #
     # The migration audit is written to MIGRATION_LOG_FILE
     # (/srv/claude-bot/watchdog/migration.log) by db.py itself.
@@ -377,7 +377,7 @@ import db
 conn = sqlite3.connect(os.environ.get("DB_PATH", "/srv/claude-bot/db.sqlite3"))
 conn.row_factory = sqlite3.Row
 try:
-    db.run_migrations(conn)
+    db.run_migrations(conn, reconcile_checksums=True)
 finally:
     conn.close()
 print("DB MIGRATIONS: ok")

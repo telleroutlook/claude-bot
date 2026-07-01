@@ -373,7 +373,7 @@ def _split_sql_statements(sql: str) -> list[str]:
     return statements
 
 
-def run_migrations(conn, migrations_dir=None) -> None:
+def run_migrations(conn, migrations_dir=None, reconcile_checksums: bool = False) -> None:
     """Apply SQL migration files in order, recording SHA256 checksums.
 
     - Creates the ``schema_migrations`` bookkeeping table
@@ -383,9 +383,9 @@ def run_migrations(conn, migrations_dir=None) -> None:
       its own BEGIN; ... COMMIT; transaction.
     - Records a SHA256 checksum of each applied file's contents.
     - Raises :class:`MigrationError` if an already-applied migration's
-      checksum changed (immutable checksums).  Intentional checksum
-      reconciliation after a deploy is the responsibility of
-      ``sync_migration_checksums()`` in ``self-update.sh``.
+      checksum changed (immutable checksums).  Deploy tooling may pass
+      ``reconcile_checksums=True`` to update stale recorded checksums for
+      already-applied migrations after code has been deployed.
     - Idempotent: re-running against an up-to-date DB is a no-op.
     - A failed migration is rolled back (no partial state).
     - A pre-framework legacy DB (tables present, no recorded migrations) is
@@ -420,12 +420,29 @@ def run_migrations(conn, migrations_dir=None) -> None:
         checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
 
         # Already applied — verify the checksum is unchanged (immutable).
-        # On mismatch, raise MigrationError: the file may have been tampered
-        # with or accidentally modified.  Intentional checksum reconciliation
-        # after a deploy is handled by sync_migration_checksums() in
-        # self-update.sh, not here.
+        # On mismatch, strict callers raise MigrationError because the file
+        # may have been tampered with or accidentally modified. Deploy tooling
+        # can explicitly opt in to reconciling stale recorded checksums.
         if version in applied:
             if applied[version] != checksum:
+                if reconcile_checksums:
+                    conn.execute(
+                        "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
+                        (checksum, version),
+                    )
+                    conn.commit()
+                    _append_migration_log(
+                        f"{datetime.now(timezone.utc).isoformat()} "
+                        f"version={version} file={filename} checksum={checksum} "
+                        f"status=CHECKSUM_UPDATED previous={applied[version]} "
+                        f"duration_ms=0"
+                    )
+                    applied[version] = checksum
+                    log.warning(
+                        "Migration %s checksum reconciled for already-applied v%d",
+                        filename, version,
+                    )
+                    continue
                 _append_migration_log(
                     f"{datetime.now(timezone.utc).isoformat()} "
                     f"version={version} file={filename} status=CHECKSUM_MISMATCH "

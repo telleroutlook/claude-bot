@@ -298,6 +298,62 @@ class TestMigrationsIdempotent(unittest.TestCase):
 
             conn.close()
 
+    def test_checksum_mismatch_can_be_reconciled_explicitly(self):
+        """Deploy tooling can opt in to reconciling stale applied checksums.
+
+        The default path remains strict, but self-update needs a deliberate
+        way to adopt harmless file-only edits to already-applied migrations
+        before applying later pending migrations.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test.db")
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+
+            custom_dir = Path(tmpdir) / "migrations"
+            custom_dir.mkdir()
+            for name in ("001_baseline.sql", "002_add_crash_loop_count.sql"):
+                src = MIGRATIONS_DIR / name
+                (custom_dir / name).write_text(
+                    src.read_text(encoding="utf-8"), encoding="utf-8"
+                )
+
+            run_migrations(conn, custom_dir)
+
+            m002 = custom_dir / "002_add_crash_loop_count.sql"
+            m002.write_text(
+                m002.read_text(encoding="utf-8")
+                + "\n-- harmless deployed comment change\n",
+                encoding="utf-8",
+            )
+            expected_checksum = hashlib.sha256(
+                m002.read_text(encoding="utf-8").encode("utf-8")
+            ).hexdigest()
+            (custom_dir / "003_new_feature.sql").write_text(
+                "ALTER TABLE jobs ADD COLUMN checksum_reconcile_test TEXT;\n",
+                encoding="utf-8",
+            )
+
+            run_migrations(conn, custom_dir, reconcile_checksums=True)
+
+            row = conn.execute(
+                "SELECT checksum FROM schema_migrations WHERE version = 2"
+            ).fetchone()
+            self.assertEqual(row["checksum"], expected_checksum)
+
+            applied = [
+                r["version"] for r in conn.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            ]
+            self.assertEqual(applied, [1, 2, 3])
+            cols = [
+                r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            ]
+            self.assertIn("checksum_reconcile_test", cols)
+
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
