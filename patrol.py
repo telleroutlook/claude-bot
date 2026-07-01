@@ -8,6 +8,8 @@ so the normal bot pipeline can implement them.
 
 Patrols:
   1. code-review   — glm-5.2 scans the repo for bugs, anti-patterns, outdated deps
+  6. cross-repo-feature-deps — identifies open issues whose implementation depends on
+     features, APIs, or changes in other repos across the organization
   2. research      — searches for relevant advisories, RFCs, ecosystem updates
   3. iteration     — looks at recent merged PRs to suggest next improvement steps
 """
@@ -80,6 +82,21 @@ ORG_COHERENCE_MAX_ISSUES = int(os.environ.get("ORG_COHERENCE_MAX_ISSUES", "3"))
 # the provider API (matches scheduler.model_for_tier("hard")).
 ORG_COHERENCE_MODEL = os.environ.get("ORG_COHERENCE_MODEL", "opus")
 ORG_COHERENCE_ORG = os.environ.get("ORG_COHERENCE_ORG", "WasmAgent")
+
+# ---------------------------------------------------------------------------
+# Cross-repo feature dependency patrol (issue #104)
+# ---------------------------------------------------------------------------
+# Scans open issues across all configured repos and identifies cases where an
+# issue's implementation requires a feature, API, or change from another repo.
+# Files dependency-tracking issues so the scheduler can prioritize correctly.
+# Uses opus for cross-repo reasoning, same as org coherence. Runs once per cycle
+# with its own cooldown (separate from org coherence and per-repo cooldowns).
+CROSS_REPO_DEPS_STATE_KEY = "cross_repo_deps"
+CROSS_REPO_DEPS_COOLDOWN_HOURS = int(os.environ.get("CROSS_REPO_DEPS_COOLDOWN_HOURS", "4"))
+CROSS_REPO_DEPS_MAX_ISSUES = int(os.environ.get("CROSS_REPO_DEPS_MAX_ISSUES", "3"))
+CROSS_REPO_DEPS_MODEL = os.environ.get("CROSS_REPO_DEPS_MODEL", "opus")
+# Max open issues to fetch per repo when scanning for cross-repo dependencies.
+CROSS_REPO_DEPS_ISSUE_LIMIT = int(os.environ.get("CROSS_REPO_DEPS_ISSUE_LIMIT", "20"))
 
 # ---------------------------------------------------------------------------
 # Self-introspection patrol (issue #13)
@@ -1606,8 +1623,381 @@ def patrol_org_coherence(
 
 
 # ---------------------------------------------------------------------------
-# Main patrol run
+# Patrol 6: Cross-repo feature dependency detection (issue #104)
 # ---------------------------------------------------------------------------
+# Scans open issues across all configured repos and asks the AI to identify
+# cases where an issue's implementation requires a feature, API, SDK, or change
+# in another repo that hasn't been shipped yet. Unlike org coherence (which finds
+# doc/config gaps), this patrol focuses on CODE-LEVEL dependencies between repos
+# — i.e. "issue A in repo X cannot be implemented until repo Y ships feature B."
+# Uses opus for cross-repo reasoning, with its own cooldown and dedup logic.
+
+CROSS_REPO_DEPS_PROMPT = """\
+You are a senior staff engineer analyzing open issues across an entire GitHub
+organization to identify CROSS-REPO FEATURE DEPENDENCIES.
+
+Organization: {org}
+
+# Configured repositories
+{repos_overview}
+
+# Per-repo context (README excerpt + exported API summary)
+{per_repo_context}
+
+# Open issues by repo (title + body excerpt)
+{open_issues_text}
+
+Your task:
+Identify up to {max_issues} open issues whose IMPLEMENTATION requires a feature,
+API, SDK, protocol change, or library from ANOTHER repo in this organization that
+has NOT been shipped yet. These are NOT about documentation or coordination —
+they are about actual code-level prerequisites.
+
+Focus on:
+- An issue requesting a feature that depends on an API/interface defined in
+  another repo that doesn't exist yet or needs changes.
+- An issue that requires a shared library or SDK from another repo to be updated
+  or extended before implementation can begin.
+- An issue that needs a protocol change or schema migration in an infra repo
+  before the consuming repo can implement the feature.
+- An issue whose acceptance criteria reference functionality that only exists
+  in another repo's planned but unimplemented roadmap.
+
+Do NOT report:
+- Issues that can be implemented independently within their own repo.
+- Documentation-only dependencies (those are handled by org coherence patrol).
+- Dependencies on external/upstream projects outside this org.
+- Issues that are already blocked/closed.
+
+For each dependency found, specify:
+- The issue (repo + number + title)
+- The blocking repo and what feature/API/change it needs to provide
+- Whether the blocking feature already has an open issue in the blocking repo
+
+Return ONLY a JSON array (max {max_issues} items):
+[
+  {{
+    "blocked_repo": "<full owner/name of the repo with the blocked issue>",
+    "blocked_issue_number": <issue number>,
+    "blocked_issue_title": "<title of the blocked issue>",
+    "blocking_repo": "<full owner/name of the repo that needs to ship first>",
+    "blocking_feature": "<specific feature/API/change needed from the blocking repo>",
+    "blocking_issue_number": <issue number in the blocking repo, or null if no issue exists>,
+    "title": "<short title for the dependency tracking issue>",
+    "body": "<2-4 sentences explaining the dependency, why it blocks, and what acceptance criteria would unblock it>",
+    "priority": <1-100, lower=higher priority>
+  }},
+  ...
+]
+
+Return [] if no cross-repo feature dependencies are found.
+"""
+
+
+def _cross_repo_deps_remaining_cooldown() -> float:
+    """Seconds left on the cross-repo-deps cooldown (0 if expired)."""
+    state = load_patrol_state()
+    last = state.get(CROSS_REPO_DEPS_STATE_KEY, 0) or 0
+    return max(0.0, CROSS_REPO_DEPS_COOLDOWN_HOURS * 3600 - (time.time() - last))
+
+
+def _mark_cross_repo_deps_run() -> None:
+    state = load_patrol_state()
+    state[CROSS_REPO_DEPS_STATE_KEY] = time.time()
+    save_patrol_state(state)
+
+
+def fetch_open_issues_with_body(repo: str, limit: int = 20) -> list[dict]:
+    """Open issues with body excerpts for a repo, via ``gh api``."""
+    out = gh([
+        "api", f"repos/{repo}/issues",
+        "--method", "GET",
+        "-f", f"per_page={min(limit, 100)}",
+        "-f", "state=open",
+        "--jq",
+        '[.[] | select(.pull_request == null) '
+        '| {number, title, body: (.body[:300] // ""), labels: [.labels[].name]}]',
+    ])
+    if not out:
+        return []
+    try:
+        data = json.loads(out)
+        return data if isinstance(data, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def build_cross_repo_deps_context(repos: list[dict], org: str) -> str:
+    """Fetch open issues and repo context across all repos, render the prompt."""
+    org_repos = fetch_org_repo_list(org)
+    repos_overview = "\n".join(
+        f"- {r.get('full_name') or r.get('name')}: "
+        f"{(r.get('description') or '(no description)').strip()}"
+        for r in org_repos[:25]
+    ) or "(could not fetch org repo list)"
+
+    xref_re = _cross_ref_pattern(org)
+    per_repo_blocks: list[str] = []
+    open_issues_blocks: list[str] = []
+
+    for rc in repos:
+        repo = rc.get("repo", "")
+        if not repo or "/" not in repo:
+            continue
+        # Fetch repo context (reuse org coherence approach)
+        readme = fetch_repo_file_excerpt(repo, "README.md", 400)
+        # Try to get API/export info from common locations
+        exports = fetch_repo_file_excerpt(repo, "package.json", 300)
+        per_repo_blocks.append(
+            f"## {repo}\n"
+            f"README (first 400 chars):\n{readme or '(none)'}\n\n"
+            f"package.json exports (first 300 chars):\n{exports or '(none)'}"
+        )
+
+        # Fetch open issues
+        issues = fetch_open_issues_with_body(repo, limit=CROSS_REPO_DEPS_ISSUE_LIMIT)
+        if issues:
+            issue_lines = []
+            for i in issues[:CROSS_REPO_DEPS_ISSUE_LIMIT]:
+                title = i.get("title", "").strip()
+                body = _sanitize_for_prompt(i.get("body", ""), 200)
+                labels = ", ".join(i.get("labels", []))
+                num = i.get("number", 0)
+                issue_lines.append(
+                    f"- #{num}: {title} [{labels}]\n  {body or '(no body)'}"
+                )
+            open_issues_blocks.append(
+                f"### {repo}\n" + "\n".join(issue_lines)
+            )
+
+    per_repo_context = "\n\n".join(per_repo_blocks) or "(no per-repo context)"
+    open_issues_text = "\n\n".join(open_issues_blocks) or "(no open issues found)"
+
+    return CROSS_REPO_DEPS_PROMPT.format(
+        org=_sanitize_for_prompt(org, 80),
+        repos_overview=_sanitize_for_prompt(repos_overview, 1500),
+        per_repo_context=_sanitize_for_prompt(per_repo_context, 4000),
+        open_issues_text=_sanitize_for_prompt(open_issues_text, 8000),
+        max_issues=CROSS_REPO_DEPS_MAX_ISSUES,
+    )
+
+
+def parse_cross_repo_deps_issues(text: str, known_repos: set[str]) -> list[dict]:
+    """Parse AI output into validated ``[{blocked_repo, title, body, priority, ...}]``.
+
+    Validates that both blocked_repo and blocking_repo are in known_repos.
+    """
+    raw = parse_issues_from_ai(text)
+    if not raw:
+        return []
+    out: list[dict] = []
+    seen_titles: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        blocked_repo = str(item.get("blocked_repo", "")).strip()
+        blocking_repo = str(item.get("blocking_repo", "")).strip()
+        title = str(item.get("title", "")).strip()
+        body = str(item.get("body", "")).strip()
+        if not blocked_repo or not blocking_repo or not title or not body:
+            continue
+        # Validate both repos are known
+        valid_repos = set()
+        for r in (blocked_repo, blocking_repo):
+            if r in known_repos:
+                valid_repos.add(r)
+            else:
+                matches = [
+                    mr for mr in known_repos
+                    if mr == r or mr.endswith("/" + r) or mr.split("/")[-1] == r
+                ]
+                if len(matches) == 1:
+                    valid_repos.add(matches[0])
+        if len(valid_repos) < 2:
+            continue
+        # Use resolved repos
+        for r in (blocked_repo, blocking_repo):
+            if r not in known_repos:
+                matches = [
+                    mr for mr in known_repos
+                    if mr == r or mr.endswith("/" + r) or mr.split("/")[-1] == r
+                ]
+                if len(matches) == 1:
+                    if r == blocked_repo:
+                        blocked_repo = matches[0]
+                    else:
+                        blocking_repo = matches[0]
+
+        key = title.lower()
+        if key in seen_titles:
+            continue
+        seen_titles.add(key)
+        try:
+            priority = int(item.get("priority", 100))
+        except (TypeError, ValueError):
+            priority = 100
+        try:
+            blocked_issue_number = int(item.get("blocked_issue_number", 0))
+        except (TypeError, ValueError):
+            blocked_issue_number = 0
+        try:
+            blocking_issue_number = int(item.get("blocking_issue_number", 0)) if item.get("blocking_issue_number") is not None else None
+        except (TypeError, ValueError):
+            blocking_issue_number = None
+        blocking_feature = str(item.get("blocking_feature", "")).strip()
+        out.append({
+            "blocked_repo": blocked_repo,
+            "blocked_issue_number": blocked_issue_number,
+            "blocked_issue_title": str(item.get("blocked_issue_title", ""))[:200],
+            "blocking_repo": blocking_repo,
+            "blocking_feature": blocking_feature,
+            "blocking_issue_number": blocking_issue_number,
+            "repo": blocked_repo,  # File against the blocked repo
+            "title": title,
+            "body": body,
+            "priority": priority,
+        })
+        if len(out) >= CROSS_REPO_DEPS_MAX_ISSUES:
+            break
+    return out
+
+
+def build_cross_repo_deps_body(candidate: dict, org: str) -> str:
+    """Issue body for a filed cross-repo feature dependency."""
+    body = _sanitize_for_prompt(candidate.get("body", ""), 1500) or "(no detail provided)"
+    blocking_repo = candidate.get("blocking_repo", "?")
+    blocked_issue = candidate.get("blocked_issue_number", 0)
+    blocked_issue_title = candidate.get("blocked_issue_title", "?")
+    blocking_feature = candidate.get("blocking_feature", "?")
+    blocking_issue = candidate.get("blocking_issue_number")
+
+    blocking_ref = ""
+    if blocking_issue:
+        blocking_ref = (
+            f"\n- Blocking issue: {blocking_repo}#{blocking_issue}"
+        )
+    else:
+        blocking_ref = (
+            f"\n- No open issue yet in {blocking_repo} for the required "
+            f"feature — one may need to be filed."
+        )
+
+    return (
+        f"<!-- patrol: cross-repo-deps -->\n"
+        f"# Cross-repo feature dependency\n\n"
+        f"Filed by the **cross-repo feature dependency patrol** (opus) after "
+        f"analyzing open issues across the `{org}` organization.\n\n"
+        f"## Dependency\n\n"
+        f"- **Blocked issue**: {candidate['blocked_repo']}#{blocked_issue} "
+        f"({blocked_issue_title})\n"
+        f"- **Blocking repo**: {blocking_repo}\n"
+        f"- **Required feature/API**: {blocking_feature}"
+        f"{blocking_ref}\n\n"
+        f"## Analysis\n\n{body}\n\n"
+        f"## Acceptance criteria\n\n"
+        f"- The blocking feature is available in {blocking_repo} (shipped or has "
+        f"an open issue with `claude` label)\n"
+        f"- The blocked issue #{blocked_issue} can proceed to implementation\n"
+        f"---\n"
+        f"_Filed by automated cross-repo dependency patrol on "
+        f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}._"
+    )[:20000]
+
+
+def file_cross_repo_deps_issue(repo: str, title: str, body: str) -> str | None:
+    """File one cross-repo dependency issue with the required label set."""
+    if not DRY_RUN:
+        ensure_label(repo, "patrol", "Filed by automated patrol", "8b5cf6")
+        ensure_label(repo, "claude", "Auto-filed by the bot", "1f883d")
+        ensure_label(repo, "claude-hard",
+                     "High-capability (opus) model task", "b60205")
+        ensure_label(repo, "cross-repo-dep",
+                     "Cross-repo feature dependency", "0366d6")
+    return file_issue(repo, title, body,
+                      labels=["claude", "patrol", "claude-hard", "cross-repo-dep"])
+
+
+def patrol_cross_repo_deps(
+    conn: sqlite3.Connection, repos: list[dict],
+    *, ai_text: str | None = None,
+) -> list[dict]:
+    """One cross-repo feature dependency cycle (issue #104).
+
+    Fetches open issues from all configured repos via ``gh api``, asks opus
+    which issues have cross-repo feature dependencies, dedups against open
+    issues, and files <= CROSS_REPO_DEPS_MAX_ISSUES dependency-tracking issues
+    with the ``claude`` + ``patrol`` + ``claude-hard`` + ``cross-repo-dep``
+    labels.
+
+    Idempotent: its own cooldown (``cross_repo_deps`` key) plus per-issue title
+    dedup prevent duplicate filing on re-run.
+
+    ``ai_text`` is injectable so unit tests can drive the parsing/filing path
+    deterministically without a real opus call; production leaves it None and
+    the opus call is made here.
+    """
+    if not repos:
+        return []
+
+    remaining = _cross_repo_deps_remaining_cooldown()
+    if remaining > 0:
+        log.info(
+            "[cross-repo-deps] On cooldown — %.0fmin of %dh remaining, skipping",
+            remaining / 60, CROSS_REPO_DEPS_COOLDOWN_HOURS,
+        )
+        return []
+
+    org = _detect_org(repos)
+    known_repos = {r["repo"] for r in repos if r.get("repo")}
+    log.info(
+        "[cross-repo-deps] Building cross-repo context for %s (%d configured repo%s)",
+        org, len(known_repos), "" if len(known_repos) == 1 else "s",
+    )
+
+    prompt = build_cross_repo_deps_context(repos, org)
+    if ai_text is None:
+        ai_text = call_ai(prompt, max_tokens=2000, model=CROSS_REPO_DEPS_MODEL)
+
+    candidates = parse_cross_repo_deps_issues(ai_text or "", known_repos)
+    if not candidates:
+        log.info("[cross-repo-deps] No cross-repo feature dependencies found — nothing to file")
+        _mark_cross_repo_deps_run()
+        return []
+
+    candidates.sort(key=lambda c: c.get("priority", 100))
+
+    # Cache of open issues per target repo so we dedup before filing.
+    open_issues_cache: dict[str, list[dict]] = {}
+    filed: list[dict] = []
+    for c in candidates:
+        repo = c["repo"]
+        title = c["title"]
+        if repo not in open_issues_cache:
+            open_issues_cache[repo] = get_open_issues(repo)
+        open_issues = open_issues_cache[repo]
+        if _similar_open_issue(open_issues, title):
+            log.info("[cross-repo-deps] Skipping duplicate on %s: %r", repo, title[:60])
+            continue
+        url = file_cross_repo_deps_issue(
+            repo, title, build_cross_repo_deps_body(c, org),
+        )
+        if url:
+            number = parse_issue_number(repo, url) or 0
+            filed.append({"repo": repo, "title": title, "url": url, "number": number})
+            open_issues.append({"number": number, "title": title, "labels": []})
+            log.info("[cross-repo-deps] Filed %s#%d — %s", repo, number, title[:60])
+
+    _mark_cross_repo_deps_run()
+    log.info(
+        "[cross-repo-deps] cycle complete: %d filed (%d candidate%s)",
+        len(filed), len(candidates),
+        "" if len(candidates) == 1 else "s",
+    )
+    return filed
+
+
+# ---------------------------------------------------------------------------
+# Main patrol run
 
 def _is_dismissed(conn: sqlite3.Connection, repo: str, title: str) -> bool:
     title_hash = hashlib.md5(title.lower().encode()).hexdigest()[:12]
@@ -1845,6 +2235,17 @@ def main():
         patrol_org_coherence(conn, repos)
     except Exception as e:
         log.exception("Org coherence patrol failed: %s", e)
+
+    # Cross-repo feature dependency patrol (issue #104): scans open issues
+    # across all repos to find code-level feature dependencies between repos.
+    # Runs once per cycle with its OWN 4h cooldown (cross_repo_deps key,
+    # separate from org coherence and per-repo cooldowns), uses opus, and
+    # files <=3 dependency-tracking issues with claude + patrol + claude-hard
+    # + cross-repo-dep labels. Wrapped so a failure never blocks other patrols.
+    try:
+        patrol_cross_repo_deps(conn, repos)
+    except Exception as e:
+        log.exception("Cross-repo feature dependency patrol failed: %s", e)
 
 
 if __name__ == "__main__":
