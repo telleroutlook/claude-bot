@@ -75,22 +75,27 @@ cmd_start() {
     local reason="${REASON:-manual}"
     local duration="${DURATION:-}"
 
-    # Escape single quotes for safe SQL interpolation (standard SQL escaping).
-    local reason_safe="${reason//\'/\'\'}"
-
     mkdir -p "$(dirname "$FLAG_FILE")"
 
-    # Record in DB
+    # Record in DB using parameterized query to prevent SQL injection.
     if command -v sqlite3 >/dev/null 2>&1 && [ -f "$DB_PATH" ]; then
         sqlite3 "$DB_PATH" \
             "INSERT INTO maintenance_windows (reason, started_by, status)
-             VALUES ('${reason_safe}', 'cli', 'active');" 2>/dev/null || true
+             VALUES (?1, 'cli', 'active');" "$reason" 2>/dev/null || true
     fi
 
-    # Create flag file
-    cat > "$FLAG_FILE" <<EOF
-{"reason": "$reason", "started_at": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')", "duration": "$duration"}
-EOF
+    # Create flag file using printf to avoid shell expansion in heredoc
+    # (prevents command injection via $reason containing $(...) or backticks).
+    local now reason_json
+    now="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    # Minimal JSON escaping: backslash, double-quote, and control chars
+    reason_json="${reason//\\/\\\\}"
+    reason_json="${reason_json//\"/\\\"}"
+    reason_json="${reason_json//$'\n'/\\n}"
+    reason_json="${reason_json//$'\r'/\\r}"
+    reason_json="${reason_json//$'\t'/\\t}"
+    printf '{"reason": "%s", "started_at": "%s", "duration": "%s"}\n' \
+        "$reason_json" "$now" "$duration" > "$FLAG_FILE"
 
     # If duration is set, schedule auto-stop with at(1) if available, or note it
     if [ -n "$duration" ]; then
@@ -98,8 +103,11 @@ EOF
         echo "Maintenance mode started (auto-expires in ${duration}s)."
         # Try to use systemd-run or at for auto-expiry
         if command -v systemd-run >/dev/null 2>&1; then
+            local db_path_q script_q
+            db_path_q=$(printf '%q' "$DB_PATH")
+            script_q=$(printf '%q' "$(readlink -f "$0")")
             systemd-run --on-active="${duration}s" --timer \
-                bash -c "DB_PATH='$DB_PATH' '$(readlink -f "$0")' stop" 2>/dev/null || true
+                bash -c "DB_PATH=$db_path_q $script_q stop" 2>/dev/null || true
         fi
     else
         log "MAINTENANCE START: reason='$reason' duration=indefinite"
