@@ -47,6 +47,7 @@ from db import (
 from provider import (
     provider_gate_allows_claim, handle_provider_error, record_provider_success,
     repo_circuit_open, record_repo_failure, record_repo_success,
+    select_provider_for_claim,
 )
 # Watchdog self-fix feedback loop (issue #7): record error events so the
 # watchdog can detect crash loops / worktree failures / systemic errors.
