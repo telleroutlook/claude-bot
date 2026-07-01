@@ -20,7 +20,7 @@ from pathlib import Path
 
 import yaml
 
-from db import open_db, DB_PATH, assert_preflight_ok as _assert_preflight_ok, record_repair
+from db import open_db, DB_PATH, assert_preflight_ok as _assert_preflight_ok, record_repair, is_maintenance_active, get_maintenance_info
 from model_registry import model_for_tier, DEFAULT_AI_MODEL
 
 logging.basicConfig(
@@ -1633,6 +1633,14 @@ def scheduler_loop():
 
     while True:
         try:
+            # Maintenance window check (issue #123): skip all polling during maintenance
+            if is_maintenance_active():
+                info = get_maintenance_info()
+                reason = info.get("reason", "unknown")
+                log.info("Maintenance mode active (reason: %s) — skipping poll cycle", reason)
+                time.sleep(POLL_INTERVAL)
+                continue
+
             recover_expired_leases(conn)
             recover_rate_limit_paused_jobs(conn)
 
