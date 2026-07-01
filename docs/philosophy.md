@@ -8,6 +8,13 @@ The system is not measured by how many issues it resolves. It is measured by **h
 
 Every time a human must SSH in, manually close an issue, push a deploy, or make a judgment call, that is a design failure that should become a future issue.
 
+This principle is quantified by the **autonomy score** (`db.compute_autonomy`,
+served at `/autonomy` on the status server): the share of resolved issues the
+bot completed end-to-end without a human — `merged / (merged + gave_up +
+discuss_only_mode)`. Outcomes that are the bot's own judgment calls
+(`permanently_excluded`, `repo_not_registered`) do not count against it. The
+score is the number we want to drive toward 100.
+
 ## What autonomous means
 
 - Discovers its own problems (via patrol, logs, CI failures)
@@ -39,3 +46,4 @@ Before implementing anything, ask:
 - #86: self-update auto-fetches new commits
 - #89: auto-close unimplementable issues
 - #91: pre-implementation judgment preamble in implement_prompt
+- #98: autonomy score dashboard (quantifies "how rarely a human intervenes")
