@@ -2,11 +2,9 @@
 -- Adds the two columns the worker uses to count and timestamp consecutive
 -- crashes so a job that keeps crashing can be auto-aborted.
 --
--- NOTE: SQLite has no `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so this
--- migration is NOT idempotent at the SQL level. db.run_migrations() handles
--- that: it records version+checksum in schema_migrations and never re-runs an
--- applied migration, and it "adopts" a legacy pre-framework database whose
--- jobs table already has these columns (records without re-running).
+-- Idempotent: db.run_migrations() catches "duplicate column name" errors from
+-- ALTER TABLE ADD COLUMN, treating them as no-ops. This means the migration
+-- is safe to re-run even if the columns already exist.
 
 BEGIN;
 
