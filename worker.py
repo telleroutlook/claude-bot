@@ -133,9 +133,25 @@ SELF_UPDATE_PENDING_FLAG = os.environ.get(
 
 
 def _self_update_pending() -> bool:
-    """True when a self-update deploy is in progress (issue #189)."""
+    """True when a self-update deploy is in progress (issue #189).
+
+    Auto-cleans a stale flag file (>10 min old) to prevent silent stall
+    from crashed self-update.sh runs (issue #253 M1).
+    """
     try:
-        return os.path.isfile(SELF_UPDATE_PENDING_FLAG)
+        st = os.stat(SELF_UPDATE_PENDING_FLAG)
+        max_age = int(os.environ.get("SELF_UPDATE_FLAG_MAX_AGE_SECS", "600"))
+        age = time.time() - st.st_mtime
+        if age > max_age:
+            log.warning("UPDATE_PENDING_FLAG is %ds old (>%ds) — stale, removing (issue #253)", int(age), max_age)
+            try:
+                os.unlink(SELF_UPDATE_PENDING_FLAG)
+            except OSError:
+                pass
+            return False
+        return True
+    except FileNotFoundError:
+        return False
     except OSError:
         return False
 
@@ -322,7 +338,7 @@ def run_codex_exec(prompt, worktree_path, model):
             env=env,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=int(os.environ.get("CODEX_TIMEOUT_SECS", "1800")),
         )
         return result.stdout + result.stderr, result.returncode, 0, 0
     finally:
@@ -2124,6 +2140,19 @@ def worker_loop(worker_id: str):
                             final["worktree_path"] if final else None,
                             final["base_branch"] if final else "main",
                         ) if final else []
+                        # Increment retry_count on failure (issue #172).
+                        # Without this, released_failed doesn't count toward
+                        # retry caps and infinite loops go undetected.
+                        if not success:
+                            try:
+                                conn.execute(
+                                    "UPDATE jobs SET retry_count = COALESCE(retry_count,0) + 1, "
+                                    "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                                    (job["id"],),
+                                )
+                                conn.commit()
+                            except Exception as e:
+                                log.warning("Could not increment retry_count for job %d: %s", job["id"], e)
                         release_self_edit(conn, job["id"], success, changed)
                         log.info("SELF_EDIT_MODE released for job %d (success=%s)",
                                  job["id"], success)
