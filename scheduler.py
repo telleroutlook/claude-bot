@@ -877,7 +877,7 @@ def reanalyze_existing_deps(conn: sqlite3.Connection, repos: list[str] | None = 
 _DEADLOCK_NOTIFY_INTERVAL = 7200
 _DEADLOCK_FLAG_PREFIX = "/srv/claude-bot/watchdog/deadlock-notify-"
 
-TERMINAL_STATES = {"merged", "blocked", "max_retry_exceeded", "provider_blocked"}
+TERMINAL_STATES = {"merged", "blocked", "max_retry_exceeded", "provider_blocked", "merge_stuck"}
 
 
 def detect_cycles_in_db(conn: sqlite3.Connection, repo: str | None = None) -> list[int]:

@@ -456,25 +456,186 @@ def post_ai_review_status(repo: str, head_sha: str, state: str, pr_url: str):
     log.info("Posted ai-review status=%s for %s", state, head_sha)
 
 
+class MergeStuckError(RuntimeError):
+    """Raised when every merge fallback strategy has been exhausted.
+
+    The caller (worker) treats this as a terminal ``merge_stuck`` state: it
+    comments on the PR with the reason and opens a follow-up issue tagged
+    ``claude-hard`` so a human can intervene (issue #179).
+    """
+
+
+# How long to wait (and how often to poll) for a PR to reach a mergeable
+# (CLEAN) state before giving up. Env-overridable.
+MERGE_POLL_TIMEOUT_S = int(os.environ.get("MERGE_POLL_TIMEOUT_S", "600"))
+MERGE_POLL_INTERVAL_S = int(os.environ.get("MERGE_POLL_INTERVAL_S", "15"))
+
+# Repos for which we already attempted the allow_auto_merge self-config, so we
+# don't repeat the PATCH on every merge attempt within one process.
+_AUTO_CONFIG_TRIED_REPOS: set[str] = set()
+
+
+def _is_auto_merge_disabled_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return (
+        "auto merge is not allowed" in msg
+        or "enablepullrequestautomerge" in msg
+    )
+
+
+def _get_pr_merge_state(repo: str, pr_number: str) -> dict:
+    """Return PR mergeability info via ``gh pr view``.
+
+    Keys of interest: ``mergeStateStatus`` (CLEAN/BEHIND/BLOCKED/DIRTY/...),
+    ``mergeable`` (MERGEABLE/CONFLICTING/UNKNOWN), ``headRefOid``.
+    Returns an empty dict if the lookup fails.
+    """
+    out = gh([
+        "pr", "view", pr_number, "--repo", repo,
+        "--json", "mergeStateStatus,mergeable,headRefOid",
+    ], check=False)
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return {}
+
+
+def _try_enable_auto_merge_setting(repo: str) -> bool:
+    """Self-heal: set ``allow_auto_merge`` (and ``delete_branch_on_merge``).
+
+    Bonus from issue #179: when auto merge is disabled, the bot (if it has
+    admin permission) permanently fixes the repo config. Requires admin;
+    otherwise the PATCH fails and we return False. Attempted at most once
+    per repo per process.
+    """
+    if repo in _AUTO_CONFIG_TRIED_REPOS:
+        return False
+    _AUTO_CONFIG_TRIED_REPOS.add(repo)
+    try:
+        gh([
+            "api", f"/repos/{repo}",
+            "--method", "PATCH",
+            "-F", "allow_auto_merge=true",
+            "-F", "delete_branch_on_merge=true",
+        ], check=True)
+        log.info("Self-configured %s: allow_auto_merge=true, delete_branch_on_merge=true", repo)
+        return True
+    except Exception as e:
+        log.warning("Could not self-configure auto_merge on %s (needs admin): %s", repo, e)
+        return False
+
+
+def _poll_for_clean_merge(repo: str, pr_number: str,
+                          timeout_s: int, interval_s: int) -> str:
+    """Poll ``mergeStateStatus`` until CLEAN, conflict, or timeout.
+
+    Returns the final state: ``CLEAN`` on success, ``DIRTY`` on a merge
+    conflict, ``TIMEOUT`` when the deadline elapses, otherwise the last
+    observed ``mergeStateStatus`` (e.g. ``BLOCKED``).
+    """
+    deadline = time.time() + timeout_s
+    last = "UNKNOWN"
+    while time.time() < deadline:
+        info = _get_pr_merge_state(repo, pr_number)
+        last = (info.get("mergeStateStatus") or "UNKNOWN").upper()
+        if last == "CLEAN":
+            return "CLEAN"
+        if last == "DIRTY":
+            return "DIRTY"
+        time.sleep(interval_s)
+    return last if last not in ("CLEAN", "") else "TIMEOUT"
+
+
 def merge_pr(repo: str, pr_number: str, head_sha: str):
+    """Merge a PR with a cascading fallback (issue #179).
+
+    Strategies, tried in order until one succeeds:
+
+      1. GitHub-side auto merge (``--auto --squash --delete-branch``).
+      2. If auto merge is disabled for the repo: self-configure
+         ``allow_auto_merge`` (admin self-heal) and retry step 1 once.
+      3. Poll ``mergeStateStatus`` until CLEAN, then merge immediately
+         (``--squash --delete-branch``) — the bot has admin, so once CI is
+         green it can merge directly even without the auto-merge feature.
+      4. If the PR is conflicting (``DIRTY``) or never becomes CLEAN: raise
+         :class:`MergeStuckError` so the worker marks the job ``merge_stuck``.
+
+    Raises:
+        RuntimeError: on SHA mismatch (security gate) or unexpected gh failure.
+        MergeStuckError: when all fallback strategies are exhausted.
+    """
     if DRY_RUN:
         log.info("[DRY_RUN] Would merge PR #%s in %s — skipping", pr_number, repo)
         return
-    current_sha = get_pr_head_sha(repo, pr_number).lower()
+    current_sha = (get_pr_head_sha(repo, pr_number) or "").lower()
     sha_norm = head_sha.lower()
     if sha_norm != current_sha:
         raise RuntimeError(
             f"SHA mismatch: reviewed {sha_norm[:12]} but current is {current_sha[:12]}"
         )
-    gh([
+
+    auto_cmd = [
         "pr", "merge", pr_number,
         "--repo", repo,
         "--squash",
         "--auto",
         "--delete-branch",
         "--match-head-commit", head_sha,
-    ])
-    log.info("Merged PR #%s", pr_number)
+    ]
+    immediate_cmd = [
+        "pr", "merge", pr_number,
+        "--repo", repo,
+        "--squash",
+        "--delete-branch",
+        "--match-head-commit", head_sha,
+    ]
+
+    # Step 1: GitHub-side auto merge.
+    try:
+        gh(auto_cmd)
+        log.info("Merged PR #%s (auto merge)", pr_number)
+        return
+    except RuntimeError as e:
+        if not _is_auto_merge_disabled_error(e):
+            raise
+        log.warning("Auto merge disabled for %s: %s — trying fallbacks", repo, e)
+
+    # Step 2 (bonus): self-configure repo settings, then retry auto merge once.
+    if _try_enable_auto_merge_setting(repo):
+        try:
+            gh(auto_cmd)
+            log.info("Merged PR #%s (auto merge after self-config)", pr_number)
+            return
+        except RuntimeError as e:
+            if _is_auto_merge_disabled_error(e):
+                log.warning("Auto merge still disabled after self-config; "
+                            "falling back to immediate merge")
+            else:
+                raise
+
+    # Step 3: wait for a CLEAN mergeable state, then merge immediately.
+    final_state = _poll_for_clean_merge(
+        repo, pr_number, MERGE_POLL_TIMEOUT_S, MERGE_POLL_INTERVAL_S)
+    if final_state == "DIRTY":
+        raise MergeStuckError(
+            f"PR #{pr_number} in {repo} has merge conflicts "
+            f"(mergeStateStatus=DIRTY) — rebase against base required before merge."
+        )
+    if final_state != "CLEAN":
+        raise MergeStuckError(
+            f"PR #{pr_number} in {repo} did not become mergeable within "
+            f"{MERGE_POLL_TIMEOUT_S}s (last mergeStateStatus={final_state})."
+        )
+
+    try:
+        gh(immediate_cmd)
+        log.info("Merged PR #%s (immediate after CI clean)", pr_number)
+    except RuntimeError as e:
+        raise MergeStuckError(
+            f"All merge strategies failed for PR #{pr_number} in {repo}: {e}"
+        )
 
 
 def verify_main_after_merge(repo: str, base_branch: str, test_cmds: list[str],

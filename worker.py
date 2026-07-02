@@ -70,7 +70,7 @@ except Exception:  # pragma: no cover - watchdog is a leaf module
 from git_ops import (
     git, gh, slugify, create_worktree, recover_worktree, remove_worktree,
     commit_and_push, amend_wip_and_push, wip_checkpoint, create_or_update_pr, get_pr_head_sha,
-    wait_for_ci, get_failed_ci_logs, post_ai_review_status, merge_pr,
+    wait_for_ci, get_failed_ci_logs, post_ai_review_status, merge_pr, MergeStuckError,
     verify_main_after_merge, is_issue_still_open, write_claude_local_permissions,
     branch_has_commits_ahead,
 )
@@ -471,6 +471,47 @@ def daily_hard_tokens_used(conn: sqlite3.Connection) -> int:
 # Review + merge helper (called from both main flow and review_failed shortcut)
 # ---------------------------------------------------------------------------
 
+def _handle_merge_stuck(conn, job_id, repo, pr_number, issue_number, title, reason):
+    """Terminal handler for jobs whose PR could not be merged (issue #179).
+
+    Marks the job ``merge_stuck``, comments on the PR with the reason, and opens
+    a follow-up issue tagged ``claude-hard`` so a human can intervene.
+    """
+    log.error("Job %d: PR #%s merge stuck: %s", job_id, pr_number, reason)
+    conn.execute("""
+        UPDATE jobs SET state='merge_stuck', stage='merge_stuck',
+            last_error=?, finished_at=CURRENT_TIMESTAMP,
+            updated_at=CURRENT_TIMESTAMP WHERE id=?
+    """, (reason[:2000], job_id))
+    conn.commit()
+    record_error_event(conn, job_id, reason, stage="merge_stuck")
+    write_status(conn)
+    pr_url = f"https://github.com/{repo}/pull/{pr_number}"
+    comment_body = (
+        f"⛔ **Merge stuck** — automated merge could not complete.\n\n"
+        f"**Reason:** {reason}\n\n"
+        f"PR: {pr_url}\n\n"
+        f"A follow-up issue has been opened (tagged `claude-hard`) for human review."
+    )
+    try:
+        gh(["pr", "comment", str(pr_number), "--repo", repo,
+            "--body", comment_body], check=False)
+    except Exception as e:
+        log.warning("Could not post merge-stuck PR comment: %s", e)
+    try:
+        followup_title = f"⛔ Merge stuck: PR #{pr_number} ({repo}#{issue_number})"
+        followup_body = (
+            f"Automated merge of PR #{pr_number} ({pr_url}) for "
+            f"{repo}#{issue_number} — *{title}* — could not be completed by the bot.\n\n"
+            f"**Reason:**\n```\n{reason[:1500]}\n```\n\n"
+            f"Manual intervention required (resolve conflict / rebase / merge by hand)."
+        )
+        gh(["issue", "create", "--repo", repo, "--title", followup_title,
+            "--body", followup_body, "--label", "claude-hard,bug"], check=False)
+    except Exception as e:
+        log.warning("Could not open merge-stuck follow-up issue: %s", e)
+
+
 def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                            model_alias, effort, review_tier, repo_cfg, job,
                            worktree_path, pr_number, head_sha, pr_url,
@@ -620,6 +661,9 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
     write_status(conn)
     try:
         merge_pr(repo, pr_number, head_sha)
+    except MergeStuckError as e:
+        _handle_merge_stuck(conn, job_id, repo, pr_number, issue_number, title, str(e))
+        return
     except RuntimeError as e:
         if "SHA mismatch" in str(e) or "match-head-commit" in str(e).lower():
             # Only retry with fresh SHA when review was approved (genuinely benign force-push race).
@@ -629,6 +673,9 @@ def _run_review_and_merge(conn, job_id, repo, base_branch, title, issue_number,
                 fresh_sha = get_pr_head_sha(repo, pr_number)
                 merge_pr(repo, pr_number, fresh_sha)
                 head_sha = fresh_sha
+            except MergeStuckError as e2:
+                _handle_merge_stuck(conn, job_id, repo, pr_number, issue_number, title, str(e2))
+                return
             except RuntimeError as e2:
                 log.error("Merge retry also failed: %s", e2)
                 conn.execute("UPDATE jobs SET state='review_failed', last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -1668,7 +1715,7 @@ def dependencies_satisfied(conn: sqlite3.Connection, job_id: int) -> tuple[bool,
     ).fetchall()
 
     blocking = []
-    terminal_states = {"merged", "blocked", "max_retry_exceeded", "provider_blocked"}
+    terminal_states = {"merged", "blocked", "max_retry_exceeded", "provider_blocked", "merge_stuck"}
     for dep in deps:
         if dep["state"] not in terminal_states:
             blocking.append(dep["id"])
@@ -1757,7 +1804,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                       AND NOT EXISTS (
                         SELECT 1 FROM jobs dep
                         WHERE dep.id IN (SELECT value FROM json_each(jobs.depends_on_jobs))
-                        AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked')
+                        AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked','merge_stuck')
                       )
                     ORDER BY COALESCE(dynamic_priority, priority) ASC, created_at ASC LIMIT 1
                 """, other_repos).fetchone()
@@ -1831,7 +1878,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                   AND j.repo != ?
                   AND NOT EXISTS (SELECT 1 FROM json_each(j.depends_on_jobs) d
                                   JOIN jobs dep ON dep.id=d.value
-                                  WHERE dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked'))
+                                  WHERE dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked','merge_stuck'))
                 ORDER BY j.priority ASC, j.created_at ASC LIMIT 1
             """, (*_exec_repos, row["repo"])).fetchone()
             if not row2:
@@ -1860,7 +1907,7 @@ def claim_job(conn: sqlite3.Connection, worker_id: str) -> sqlite3.Row | None:
                     SELECT 1 FROM jobs dep
                     WHERE dep.id IN (
                       SELECT value FROM json_each(j.depends_on_jobs)
-                    ) AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked')
+                    ) AND dep.state NOT IN ('merged','blocked','max_retry_exceeded','provider_blocked','merge_stuck')
                   )
                 ORDER BY j.priority ASC, j.created_at ASC
                 LIMIT 1

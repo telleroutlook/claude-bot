@@ -127,9 +127,19 @@ check_gate() {
 
     local n
 
-    # NOTE (issue #189): 'running' jobs no longer gate a deploy. In-flight work
-    # is drained (reset to 'pending' + worker stopped) just before the deploy,
-    # so the bot's own improvements always take priority over running tasks.
+    # 0. No running jobs (HARD safety gate). Never swap code under a worker that
+    # may be mid-flight in a non-transactional/non-reentrant operation —
+    # force-SIGTERMing it could yank state mid-flight or orphan the job. Fails
+    # closed: if the DB cannot be queried we do NOT deploy.
+    n=$(_count "SELECT COUNT(*) FROM jobs WHERE state='running';")
+    if [ "$n" = "ERR" ]; then
+        log "GATE FAIL (fail-closed): cannot query running jobs"
+        return 1
+    fi
+    if [ "$n" -gt 0 ]; then
+        log "GATE SKIP: $n running job(s) — wait for finish/drain before deploy"
+        return 1
+    fi
 
     # 1. No pending/fixing jobs with priority < LOW_PRIORITY_CEIL.
     n=$(_count "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','fixing') AND priority < $LOW_PRIORITY_CEIL;")
