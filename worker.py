@@ -294,6 +294,10 @@ _handler.addFilter(WorkerFilter())
 logging.basicConfig(level=logging.INFO, handlers=[_handler])
 log = logging.getLogger("worker")
 
+# Codex fallback: track per-worktree empty-diff runs so we can surface a
+# context-rebuild signal instead of silently looping (see claude-bot-go#23).
+CODEX_EMPTY_DIFF_COUNT: dict = {}
+
 
 # ---------------------------------------------------------------------------
 # Codex fallback
@@ -325,6 +329,7 @@ def run_codex_exec(prompt, worktree_path, model):
     isolated_db = isolated_db_path_for_worktree(worktree_path)
     env = os.environ.copy()
     env["DB_PATH"] = isolated_db
+    started = time.monotonic()
     try:
         result = subprocess.run(
             [
@@ -340,6 +345,49 @@ def run_codex_exec(prompt, worktree_path, model):
             text=True,
             timeout=int(os.environ.get("CODEX_TIMEOUT_SECS", "1800")),
         )
+        runtime_secs = time.monotonic() - started
+        # Diagnostic summary — makes rate-limit / empty-output loops visible.
+        log.info(
+            "codex_exec done cwd=%s model=%s returncode=%d stdout_bytes=%d stderr_bytes=%d runtime_secs=%.1f",
+            worktree_path, model, result.returncode,
+            len(result.stdout), len(result.stderr), runtime_secs,
+        )
+        if result.returncode == 0 and len(result.stdout.strip()) < 50:
+            tail = (result.stdout + result.stderr)[-200:].replace("\n", " | ")
+            log.warning("codex_exec suspiciously short output tail=%r", tail)
+
+        # Probe worktree — did Codex actually produce a change?
+        try:
+            st = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=worktree_path, capture_output=True, text=True, timeout=10,
+            )
+            df = subprocess.run(
+                ["git", "diff", "--numstat", "HEAD"],
+                cwd=worktree_path, capture_output=True, text=True, timeout=10,
+            )
+            status_empty = not (st.stdout or "").strip()
+            diff_empty = not (df.stdout or "").strip()
+            if result.returncode == 0 and status_empty and diff_empty:
+                cnt = CODEX_EMPTY_DIFF_COUNT.get(worktree_path, 0) + 1
+                CODEX_EMPTY_DIFF_COUNT[worktree_path] = cnt
+                tail = (result.stdout + result.stderr)[-200:].replace("\n", " | ")
+                log.warning(
+                    "EMPTY_DIFF_DETECTED_AFTER_CODEX cwd=%s prompt_len=%d count=%d tail=%r",
+                    worktree_path, len(prompt), cnt, tail,
+                )
+                if cnt >= 2:
+                    log.warning(
+                        "codex empty-diff streak=%d at %s — downstream should rebuild prompt context (see claude-bot-go#23)",
+                        cnt, worktree_path,
+                    )
+            else:
+                # Codex did something — reset the streak for this worktree.
+                if worktree_path in CODEX_EMPTY_DIFF_COUNT:
+                    CODEX_EMPTY_DIFF_COUNT.pop(worktree_path, None)
+        except Exception as e:
+            log.warning("codex diff probe failed: %s", e)
+
         return result.stdout + result.stderr, result.returncode, 0, 0
     finally:
         cleanup_isolated_db(isolated_db)
