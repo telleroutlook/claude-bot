@@ -308,6 +308,13 @@ def run_codex_exec(prompt, worktree_path, model):
     # worktree) never touches the production DB (issue #162).
     isolated_db = isolated_db_path_for_worktree(worktree_path)
     env = os.environ.copy()
+    # Strip secrets from the Codex subprocess — it authenticates via
+    # ~/.codex/auth.json and must never hold GitHub/npm/Anthropic credentials.
+    # Mirrors run_claude()'s env scrub (issue #170: secret-token audit). Without
+    # this, GH_TOKEN etc. would leak into the agent's /proc/*/cmdline-visible
+    # environment and any code it executes inside the worktree.
+    for secret_key in ("GH_TOKEN", "GITHUB_TOKEN", "NPM_TOKEN", "ANTHROPIC_API_KEY"):
+        env.pop(secret_key, None)
     env["DB_PATH"] = isolated_db
     try:
         result = subprocess.run(

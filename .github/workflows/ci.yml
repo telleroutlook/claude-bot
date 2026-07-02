@@ -23,6 +23,9 @@ jobs:
       - name: Shell script syntax
         run: |
           find bin/ -name "*.sh" | xargs -I{} bash -n {} && echo "All .sh files OK"
+      - name: Secret-argument scan (issue #170)
+        run: |
+          python3 bin/secret_arg_scan.py
       - name: Validate repos.yml (preflight config guard)
         run: |
           PREFLIGHT_CONFIG_ONLY=1 bash bin/preflight.sh
