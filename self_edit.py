@@ -56,6 +56,13 @@ SELF_EDIT_LOG = os.environ.get(
 # A stale lock auto-releases after this many minutes (acceptance criteria: 30).
 SELF_EDIT_STALE_MINUTES = int(os.environ.get("SELF_EDIT_STALE_MINUTES", "30"))
 
+# After this many consecutive self-edit failures (released_failed) for one
+# (repo, issue_number), the worker marks the issue ``blocked`` and asks for a
+# human review (issue #172). Without this cap a self-edit job that fails via
+# the release path loops forever because ``retry_count`` is the only failure
+# counter and it was never incremented on this path.
+SELF_EDIT_RETRY_CAP = int(os.environ.get("SELF_EDIT_RETRY_CAP", "3"))
+
 # Files in claude-bot whose mutation by a running job could affect the live
 # worker. Used only as a descriptive hint when no specific files can be parsed
 # from the issue body.
@@ -82,6 +89,7 @@ CREATE TABLE IF NOT EXISTS self_edit_locks (
   repo TEXT NOT NULL,
   issue_number INTEGER,
   expected_files TEXT DEFAULT '[]',
+  retry_count_at_engage INTEGER,
   engaged_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   released_at TEXT,
   status TEXT NOT NULL DEFAULT 'active'
@@ -95,9 +103,20 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     Runs the cheap ``CREATE TABLE IF NOT EXISTS`` on every call. Self-edit jobs
     are rare, so this is negligible overhead and avoids any per-connection
     caching pitfalls across separate DB files.
+
+    Also back-fills the ``retry_count_at_engage`` column (added issue #172) on
+    pre-existing databases that already have the table.
     """
     try:
         conn.executescript(SELF_EDIT_LOCKS_SCHEMA)
+        cols = {row[1] for row in conn.execute(
+            "PRAGMA table_info(self_edit_locks)"
+        )}
+        if "retry_count_at_engage" not in cols:
+            conn.execute(
+                "ALTER TABLE self_edit_locks "
+                "ADD COLUMN retry_count_at_engage INTEGER"
+            )
         conn.commit()
     except sqlite3.Error as e:
         log.debug("self_edit schema ensure skipped: %s", e)
@@ -170,41 +189,139 @@ def _log_event(event: str, **fields) -> None:
 # Lock lifecycle
 # ---------------------------------------------------------------------------
 
+def _read_job_retry_count(conn: sqlite3.Connection, job_id: int) -> int | None:
+    """Best-effort read of ``jobs.retry_count`` for ``job_id``.
+
+    Returns ``None`` when the ``jobs`` table or the row is absent — e.g. in
+    isolated unit tests that only create ``self_edit_locks``. Never raises.
+    """
+    try:
+        row = conn.execute(
+            "SELECT retry_count FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        return int(row[0]) if row else None
+    except sqlite3.Error:
+        return None
+
+
 def engage(conn: sqlite3.Connection, job_id: int, repo: str,
            issue_number: int, expected_files: list[str] | None = None) -> None:
     """Mark a self-edit lock active for ``job_id`` and set SELF_EDIT_MODE=1.
 
     Safe to call repeatedly for the same job (e.g. on retry): resets the
     engagement timestamp so stale accounting restarts from now.
+
+    Also snapshots the job's current ``retry_count`` into
+    ``retry_count_at_engage``. ``release()`` compares against this baseline to
+    increment the counter exactly once per failed attempt, even when a sibling
+    failure path (e.g. ``worker.mark_failed``) already incremented it (issue #172).
     """
     ensure_schema(conn)
     expected = list(expected_files or [])
+    retry_count_at_engage = _read_job_retry_count(conn, job_id)
     conn.execute(
         """
         INSERT INTO self_edit_locks
-            (job_id, repo, issue_number, expected_files, engaged_at, status)
-        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'active')
+            (job_id, repo, issue_number, expected_files, retry_count_at_engage,
+             engaged_at, status)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 'active')
         ON CONFLICT(job_id) DO UPDATE SET
             repo=excluded.repo,
             issue_number=excluded.issue_number,
             expected_files=excluded.expected_files,
+            retry_count_at_engage=excluded.retry_count_at_engage,
             engaged_at=CURRENT_TIMESTAMP,
             released_at=NULL,
             status='active'
         """,
-        (job_id, repo, issue_number, json.dumps(expected)),
+        (job_id, repo, issue_number, json.dumps(expected), retry_count_at_engage),
     )
     conn.commit()
     os.environ["SELF_EDIT_MODE"] = "1"
     _log_event("engage", job_id=job_id, repo=repo, issue_number=issue_number,
-               expected_files=expected)
+               expected_files=expected, retry_count_at_engage=retry_count_at_engage)
 
 
 def release(conn: sqlite3.Connection, job_id: int, success: bool,
-            changed_files: list[str] | None = None) -> None:
-    """Release the self-edit lock for ``job_id`` and log the outcome."""
+            changed_files: list[str] | None = None) -> dict:
+    """Release the self-edit lock for ``job_id`` and log the outcome.
+
+    On failure (``success=False``) this also bumps ``jobs.retry_count`` for the
+    job — unless another failure path (e.g. ``worker.mark_failed``) already
+    incremented it during this attempt. The ``retry_count_at_engage`` snapshot
+    taken in :func:`engage` is used to detect that, so a failure is never
+    counted twice. This is the fix for issue #172: previously the
+    ``released_failed`` path never touched ``retry_count``, so the same failing
+    self-edit implementation looped forever with the counter frozen at 0 and no
+    retry cap could ever trigger.
+
+    Returns a dict describing the outcome so callers (the worker) can enforce a
+    retry cap and post a comment::
+
+        {
+          "status": "released" | "released_failed",
+          "success": bool,
+          "incremented": bool,        # whether retry_count was bumped this call
+          "prev_retry_count": int|None,
+          "retry_count": int|None,    # job retry_count after this call
+          "repo": str|None,
+          "issue_number": int|None,
+        }
+    """
     ensure_schema(conn)
     status = "released" if success else "released_failed"
+
+    result = {
+        "status": status,
+        "success": bool(success),
+        "incremented": False,
+        "prev_retry_count": None,
+        "retry_count": None,
+        "repo": None,
+        "issue_number": None,
+    }
+
+    # Resolve repo / issue_number / baseline from the lock row (authoritative
+    # for the self-edit context) so callers can post a comment without a second
+    # lookup, and we can detect a pre-counted failure.
+    lock_row = None
+    try:
+        lock_row = conn.execute(
+            "SELECT repo, issue_number, retry_count_at_engage "
+            "FROM self_edit_locks WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        pass
+    if lock_row:
+        result["repo"] = lock_row["repo"]
+        result["issue_number"] = lock_row["issue_number"]
+
+    # On failure, make sure the job's retry_count reflects this attempt — but
+    # only if no sibling failure path already incremented it. The baseline
+    # captured at engage() lets us tell the two apart (issue #172).
+    if not success:
+        cur_count = _read_job_retry_count(conn, job_id)
+        baseline = lock_row["retry_count_at_engage"] if lock_row else None
+        result["prev_retry_count"] = cur_count
+        if cur_count is not None and (baseline is None or cur_count == baseline):
+            new_count = cur_count + 1
+            try:
+                conn.execute(
+                    "UPDATE jobs SET retry_count=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=?",
+                    (new_count, job_id),
+                )
+                result["incremented"] = True
+                result["retry_count"] = new_count
+            except sqlite3.Error as e:
+                log.debug("self_edit release: could not bump retry_count: %s", e)
+                result["retry_count"] = cur_count
+        else:
+            # Already incremented by another path (e.g. mark_failed) — do not
+            # double-count. Surface the current value for cap accounting.
+            result["retry_count"] = cur_count
+
     conn.execute(
         """
         UPDATE self_edit_locks
@@ -218,7 +335,10 @@ def release(conn: sqlite3.Connection, job_id: int, success: bool,
     if not is_any_active(conn):
         os.environ.pop("SELF_EDIT_MODE", None)
     _log_event("release", job_id=job_id, success=bool(success), status=status,
-               changed_files=list(changed_files or []))
+               changed_files=list(changed_files or []),
+               incremented=result["incremented"],
+               retry_count=result["retry_count"])
+    return result
 
 
 def is_any_active(conn: sqlite3.Connection) -> bool:

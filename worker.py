@@ -83,6 +83,7 @@ from claude_ops import (
 from self_edit import (
     is_self_edit_repo, engage as engage_self_edit, release as release_self_edit,
     expected_files_from_issue, changed_files_in_worktree, SelfEditHeartbeat,
+    SELF_EDIT_RETRY_CAP,
 )
 
 # ---------------------------------------------------------------------------
@@ -2077,9 +2078,52 @@ def worker_loop(worker_id: str):
                             final["worktree_path"] if final else None,
                             final["base_branch"] if final else "main",
                         ) if final else []
-                        release_self_edit(conn, job["id"], success, changed)
+                        rel = release_self_edit(conn, job["id"], success, changed)
                         log.info("SELF_EDIT_MODE released for job %d (success=%s)",
                                  job["id"], success)
+                        # Retry cap on the released_failed path (issue #172):
+                        # after SELF_EDIT_RETRY_CAP consecutive failures, mark
+                        # the issue blocked and ask for a human review so the
+                        # same failing self-edit implementation cannot loop
+                        # forever with retry_count frozen at 0. Only act when
+                        # the job is still in a re-runnable (non-terminal) state.
+                        _rerunnable = (
+                            final is not None
+                            and final["state"] in (
+                                "pending", "fixing", "remote_ci_failed",
+                                "review_failed", "reviewing",
+                            )
+                        )
+                        if (not success and rel is not None
+                                and rel.get("retry_count") is not None
+                                and rel["retry_count"] >= SELF_EDIT_RETRY_CAP
+                                and _rerunnable):
+                            cap_reason = (
+                                f"Self-edit retry cap reached "
+                                f"({rel['retry_count']} consecutive failures) — "
+                                f"marking blocked for human review."
+                            )
+                            mark_blocked(conn, job["id"], cap_reason,
+                                         stage="self_edit_retry_cap")
+                            try:
+                                gh([
+                                    "issue", "comment",
+                                    str(job["issue_number"]), "--repo", job["repo"],
+                                    "--body",
+                                    ("⚠️ **Self-edit retry cap reached**\n\n"
+                                     f"This issue has failed "
+                                     f"{rel['retry_count']} consecutive time(s) "
+                                     f"via the self-edit release path and has "
+                                     f"been marked **blocked** for human review.\n\n"
+                                     f"Please inspect the failure (job logs / "
+                                     f"`last_error`) and re-add the `claude` "
+                                     f"label once the root cause is resolved."),
+                                ], check=False)
+                            except Exception:
+                                log.debug(
+                                    "self-edit retry-cap comment failed",
+                                    exc_info=True,
+                                )
                     except Exception:
                         log.exception(
                             "Could not release SELF_EDIT_MODE for job %d",

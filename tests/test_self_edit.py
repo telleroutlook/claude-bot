@@ -42,6 +42,40 @@ def _fresh_conn() -> sqlite3.Connection:
     return conn
 
 
+# Minimal ``jobs`` schema — only the columns self_edit.release() touches. The
+# real schema lives in db.py; tests deliberately keep this tiny and isolated.
+_JOBS_DDL = """
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER PRIMARY KEY,
+  repo TEXT NOT NULL,
+  issue_number INTEGER,
+  state TEXT NOT NULL DEFAULT 'pending',
+  stage TEXT NOT NULL DEFAULT 'queued',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
+def _conn_with_jobs() -> sqlite3.Connection:
+    """A fresh DB that also has a ``jobs`` table (for retry_count tests)."""
+    conn = _fresh_conn()
+    conn.executescript(_JOBS_DDL)
+    conn.commit()
+    return conn
+
+
+def _insert_job(conn, job_id, repo="telleroutlook/claude-bot", issue_number=6,
+                retry_count=0, state="review_failed"):
+    conn.execute(
+        "INSERT INTO jobs (id, repo, issue_number, state, retry_count) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (job_id, repo, issue_number, state, retry_count),
+    )
+    conn.commit()
+
+
 class IsSelfEditRepoTests(unittest.TestCase):
     def test_matches_bot_repo_case_and_space_insensitive(self):
         self.assertTrue(self_edit.is_self_edit_repo("telleroutlook/claude-bot"))
@@ -124,6 +158,91 @@ class EngageReleaseTests(unittest.TestCase):
         self.assertEqual(os.environ.get("SELF_EDIT_MODE"), "1")
         self_edit.release(self.conn, 106, success=True)
         self.assertNotIn("SELF_EDIT_MODE", os.environ)
+
+
+class ReleaseRetryCountTests(unittest.TestCase):
+    """Issue #172: the released_failed path must increment jobs.retry_count so
+    that retry caps can actually trigger."""
+
+    def setUp(self):
+        self.conn = _conn_with_jobs()
+        os.environ.pop("SELF_EDIT_MODE", None)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _count(self, job_id):
+        return self.conn.execute(
+            "SELECT retry_count FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()["retry_count"]
+
+    def test_failed_release_increments_retry_count(self):
+        _insert_job(self.conn, 501, retry_count=0)
+        self_edit.engage(self.conn, 501, "telleroutlook/claude-bot", 30)
+        res = self_edit.release(self.conn, 501, success=False)
+        self.assertEqual(self._count(501), 1)
+        self.assertTrue(res["incremented"])
+        self.assertEqual(res["retry_count"], 1)
+        self.assertEqual(res["prev_retry_count"], 0)
+        self.assertEqual(res["repo"], "telleroutlook/claude-bot")
+        self.assertEqual(res["issue_number"], 30)
+
+    def test_success_release_does_not_increment(self):
+        _insert_job(self.conn, 502, retry_count=0)
+        self_edit.engage(self.conn, 502, "telleroutlook/claude-bot", 30)
+        res = self_edit.release(self.conn, 502, success=True,
+                                changed_files=["worker.py"])
+        self.assertEqual(self._count(502), 0)
+        self.assertFalse(res["incremented"])
+        self.assertEqual(res["status"], "released")
+        self.assertIsNone(res["retry_count"])
+
+    def test_consecutive_failures_accumulate(self):
+        """Simulate the scheduler/worker cycle: 4 failed attempts must push
+        retry_count from 0 to 4 (previously it stayed frozen at 0)."""
+        _insert_job(self.conn, 503, retry_count=0)
+        for expected in range(4):
+            # Each attempt: worker re-reads the row's current retry_count, so
+            # re-engage snapshots the updated baseline.
+            self_edit.engage(self.conn, 503, "telleroutlook/claude-bot", 30)
+            res = self_edit.release(self.conn, 503, success=False)
+            self.assertEqual(res["retry_count"], expected + 1)
+        self.assertEqual(self._count(503), 4)
+
+    def test_no_double_count_when_mark_failed_already_incremented(self):
+        """If a sibling failure path (e.g. worker.mark_failed) already bumped
+        retry_count during this attempt, release() must NOT count it again."""
+        _insert_job(self.conn, 504, retry_count=0)
+        self_edit.engage(self.conn, 504, "telleroutlook/claude-bot", 30)
+        # Simulate mark_failed running between engage and release:
+        self.conn.execute(
+            "UPDATE jobs SET retry_count=retry_count+1 WHERE id=?", (504,)
+        )
+        self.conn.commit()
+        res = self_edit.release(self.conn, 504, success=False)
+        self.assertEqual(self._count(504), 1)  # not 2
+        self.assertFalse(res["incremented"])
+        self.assertEqual(res["retry_count"], 1)
+
+    def test_failed_release_without_jobs_table_is_safe(self):
+        """release() must not blow up when no jobs table/row exists (isolated
+        self_edit_locks-only context). It still marks the lock released_failed."""
+        conn = _fresh_conn()  # no jobs table
+        try:
+            self_edit.engage(conn, 505, "telleroutlook/claude-bot", 30)
+            res = self_edit.release(conn, 505, success=False)
+            row = conn.execute(
+                "SELECT status FROM self_edit_locks WHERE job_id=505"
+            ).fetchone()
+            self.assertEqual(row["status"], "released_failed")
+            self.assertFalse(res["incremented"])
+            self.assertIsNone(res["retry_count"])
+        finally:
+            conn.close()
+
+    def test_cap_value_is_three_by_default(self):
+        # Sanity-check the default cap referenced by the worker (issue #172).
+        self.assertEqual(self_edit.SELF_EDIT_RETRY_CAP, 3)
 
 
 class StaleReleaseTests(unittest.TestCase):
