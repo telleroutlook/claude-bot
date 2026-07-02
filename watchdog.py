@@ -51,7 +51,7 @@ GH_TOKEN = os.environ.get("GH_TOKEN", "")
 
 # The bot's own repo — self-fix issues are filed here so the normal pipeline can
 # implement them. Defaults to the repo named in issue #7.
-SELF_FIX_REPO = os.environ.get("SELF_FIX_REPO", "telleroutlook/claude-bot")
+SELF_FIX_REPO = os.environ.get("SELF_FIX_REPO", "")
 SELF_FIX_LABEL = os.environ.get("SELF_FIX_LABEL", "self-fix")
 
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")

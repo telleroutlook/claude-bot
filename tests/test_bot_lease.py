@@ -254,8 +254,8 @@ class TestBotLease(unittest.TestCase):
         # Deterministic shape: claude-bot-py-{host}-worker-{id}
         self.assertRegex(bid, r"^claude-bot-py-.+-worker-7$")
         # Explicit BOT_ID wins.
-        with patch_dict(os.environ, {"BOT_ID": "claude-bot-go-bigmem-worker-1"}, keys=("BOT_ID",)):
-            self.assertEqual(get_bot_id("1"), "claude-bot-go-bigmem-worker-1")
+        with patch_dict(os.environ, {"BOT_ID": "claude-bot-go-worker-1"}, keys=("BOT_ID",)):
+            self.assertEqual(get_bot_id("1"), "claude-bot-go-worker-1")
 
     # --- extra protocol edge coverage ---
 
@@ -272,11 +272,11 @@ class TestBotLease(unittest.TestCase):
         self.assertIsNotNone(cid)
 
     def test_render_round_trips_through_parse(self):
-        body = build_lease_body("claude-bot-py-bigmem-worker-1", "130", now=NOW)
+        body = build_lease_body("claude-bot-py-worker-1", "130", now=NOW)
         parsed = parse_lease(body)
         self.assertTrue(parsed["active"])
         self.assertFalse(parsed["released"])
-        self.assertEqual(parsed["bot_id"], "claude-bot-py-bigmem-worker-1")
+        self.assertEqual(parsed["bot_id"], "claude-bot-py-worker-1")
         self.assertEqual(parsed["job_id"], "130")
         self.assertEqual(parsed["started"], NOW)
         self.assertEqual(parsed["last_heartbeat"], NOW)

@@ -2,7 +2,7 @@
 # bin/self-update.sh — closed-loop self-update for claude-bot.
 #
 # Runs every 5 minutes via the systemd timer claude-self-update.timer.
-# When the source clone ($SRC_REPO, default /root/github/claude-bot) falls
+# When the source clone ($SRC_REPO, default /srv/claude-bot-src) falls
 # behind origin/main, this script deploys the new code to the live bot
 # ($DEPLOY_DIR, default /srv/claude-bot) and restarts the services that run
 # that code.
@@ -48,7 +48,7 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 # Configuration (env-overridable)
 # ---------------------------------------------------------------------------
-SRC_REPO="${SELF_UPDATE_SRC_REPO:-/root/github/claude-bot}"
+SRC_REPO="${SELF_UPDATE_SRC_REPO:-/srv/claude-bot-src}"
 DEPLOY_DIR="${SELF_UPDATE_DEPLOY_DIR:-/srv/claude-bot}"
 DB_PATH="${DB_PATH:-/srv/claude-bot/db.sqlite3}"
 LOG_DIR="${SELF_UPDATE_LOG_DIR:-/srv/claude-bot/watchdog}"
@@ -57,7 +57,7 @@ STATE_FILE="${SELF_UPDATE_STATE_FILE:-$LOG_DIR/self-update.last}"   # epoch of l
 DEPLOYED_HEAD_FILE="${SELF_UPDATE_DEPLOYED_HEAD_FILE:-$LOG_DIR/self-update.deployed-head}"  # commit hash of last deployed code
 STALL_FILE="${SELF_UPDATE_STALL_FILE:-$LOG_DIR/self-update.stall}"   # epoch when consecutive gate skips began
 LOCK_FILE="${SELF_UPDATE_LOCK_FILE:-$LOG_DIR/self-update.lock}"
-ALERT_REPO="${SELF_UPDATE_ALERT_REPO:-telleroutlook/claude-bot}"
+ALERT_REPO="${SELF_UPDATE_ALERT_REPO:-}"
 SNAPSHOT_KEEP="${SELF_UPDATE_SNAPSHOT_KEEP:-5}"
 ANTIFLAP_SEC="${SELF_UPDATE_ANTIFLAP_SEC:-600}"      # 10 minutes
 STALL_FORCE_SEC="${SELF_UPDATE_STALL_FORCE_SEC:-3600}"  # 1 hour: force-deploy after this many seconds of consecutive gate blocks
@@ -687,7 +687,7 @@ last known-good snapshot, so it should still be operational.
   `/srv/claude-bot/watchdog/self-update.log`.
 - If the source clone has drifted (local edits blocking `--ff-only`), re-sync
   it after confirming no valuable local hotfixes would be lost:
-  `git -C /root/github/claude-bot reset --hard origin/main`
+  `git -C "$SRC_REPO" reset --hard origin/main` (where SRC_REPO defaults to /srv/claude-bot-src)
 
 ### Recent audit log
 ```

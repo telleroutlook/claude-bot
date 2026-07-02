@@ -2,7 +2,7 @@
 # deploy.sh — copy bot files to VPS and install systemd services.
 #
 # Usage:
-#   VPS=root@141.98.198.106 ./deploy.sh              # production profile (default)
+#   VPS=root@your-vps-host ./deploy.sh              # production profile (default)
 #   VPS=root@host PROFILE=staging ./deploy.sh       # staging profile
 #   VPS=root@host ./deploy.sh --profile minimal      # minimal profile
 #   ./deploy.sh --list-profiles                      # list available profiles
@@ -78,7 +78,7 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Environment variables:"
             echo "  VPS          Target host (user@host) — required"
-            echo "  SSH_KEY      SSH private key path (default: ~/.ssh/vps-greencloud-jp-bigmem.key)"
+            echo "  SSH_KEY      SSH private key path (default: ~/.ssh/claude-bot-vps.key)"
             echo "  PROFILE      Deployment profile name (default: production)"
             echo ""
             echo "Profiles defined in profiles.yml control which services, resource"
@@ -102,7 +102,7 @@ _PROFILE_NAME="${_PROFILE_NAME:-${PROFILE:-production}}"
 load_profile_vars
 
 VPS="${VPS:?Set VPS=user@host}"
-SSH_KEY="${SSH_KEY:-~/.ssh/vps-greencloud-jp-bigmem.key}"
+SSH_KEY="${SSH_KEY:-~/.ssh/claude-bot-vps.key}"
 
 SSH="ssh -i $SSH_KEY -o StrictHostKeyChecking=accept-new"
 SCP="scp -i $SSH_KEY"

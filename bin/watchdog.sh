@@ -7,7 +7,7 @@ set -euo pipefail
 SERVICES=("claude-scheduler" "claude-worker@1")
 DB_PATH="${DB_PATH:-/srv/claude-bot/db.sqlite3}"
 GH_TOKEN="${GH_TOKEN:-}"
-ALERT_REPO="${ALERT_REPO:-telleroutlook/claude-bot}"
+ALERT_REPO="${ALERT_REPO:-}"
 MAX_RESTART_ATTEMPTS=3
 WATCHDOG_STATE_DIR="/srv/claude-bot/watchdog"
 mkdir -p "$WATCHDOG_STATE_DIR"
@@ -30,7 +30,7 @@ The watchdog attempted automatic recovery but the service did not come back up.
 
 **Manual steps:**
 \`\`\`bash
-ssh vps-bigmen
+ssh your-vps-host
 systemctl status $service
 journalctl -u $service -n 50
 systemctl restart $service
@@ -52,7 +52,7 @@ resolve_github_alert() {
 
 # ---------------------------------------------------------------------------
 # Self-edit safety guard (issue #6).
-# A job that edits telleroutlook/claude-bot itself claims a row in the
+# A job that edits the bot's own repo (SELF_EDIT_REPO) claims a row in the
 # self_edit_locks table (status='active') via worker.py. While any such lock
 # is active we must NOT restart services (the running worker may be executing
 # code that is being changed). Stale locks (held > SELF_EDIT_STALE_MINUTES,

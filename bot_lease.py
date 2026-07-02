@@ -24,7 +24,7 @@ Lease comment format (active):
     <!-- claude-bot-lease v1 -->
     🤖 **This issue is being worked on.**
 
-    - **Bot ID**: `claude-bot-py-bigmem-worker-1`
+    - **Bot ID**: `claude-bot-worker-1`
     - **Job ID**: `130`
     - **Started**: `2026-07-02T06:00:00Z`
     - **Last heartbeat**: `2026-07-02T06:02:34Z`

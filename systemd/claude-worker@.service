@@ -1,5 +1,5 @@
 [Unit]
-Description=Claude Code GLM Worker %i
+Description=Claude Bot Worker %i
 After=network-online.target
 Wants=network-online.target
 
@@ -9,7 +9,7 @@ User=claudebot
 WorkingDirectory=/srv/claude-bot
 EnvironmentFile=/etc/claude-bot/claude-bot.env
 Environment=PYTHONPATH=/srv/claude-bot
-Environment=BOT_ID=claude-bot-py-bigmem-worker-%i
+Environment=BOT_ID=claude-bot-worker-%i
 ExecStart=/usr/bin/python3 /srv/claude-bot/worker.py --worker-id %i
 Restart=always
 RestartSec=10

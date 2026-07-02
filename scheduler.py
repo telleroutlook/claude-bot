@@ -57,7 +57,12 @@ MEMBER_CACHE_TTL = 3600  # 1 hour
 _PATROL_LABELS = frozenset({"patrol", "self-fix"})
 
 # Bot accounts that are always treated as org members (defense-in-depth).
-_TRUSTED_BOT_LOGINS = frozenset({"telleroutlook"})
+# Set via TRUSTED_BOT_LOGINS env var (comma-separated list of GitHub logins).
+_TRUSTED_BOT_LOGINS = frozenset(
+    login.strip()
+    for login in os.environ.get("TRUSTED_BOT_LOGINS", "").split(",")
+    if login.strip()
+)
 
 # Far-future timestamp used for permanent member-cache entries.
 _PERMANENT_CACHE_TS = 9999999999.0  # 2286-11-20
@@ -89,7 +94,8 @@ _member_cache: dict = _load_member_cache()
 # Permanently cache bot accounts as org members so they are never treated as
 # external.  Uses a far-future timestamp that survives _save_member_cache's
 # TTL filter (now - far_future is negative < TTL).
-for _org in ("WasmAgent",):
+_TRUSTED_ORG = os.environ.get("TRUSTED_BOT_ORG", "")
+for _org in ([_TRUSTED_ORG] if _TRUSTED_ORG else []):
     for _login in _TRUSTED_BOT_LOGINS:
         _member_cache[f"{_org}/{_login}"] = (True, _PERMANENT_CACHE_TS)
 

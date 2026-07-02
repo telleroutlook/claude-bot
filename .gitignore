@@ -6,3 +6,26 @@ logs/
 patrol-state.json
 .claude/
 FULL_ISSUE_BODY.md
+
+# SQLite databases and auxiliary files
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+
+# Runtime state written by watchdog / workers
+backups/
+watchdog/
+metrics.jsonl
+status.json
+member-cache.json
+scheduler-trigger
+self-update.*.flag
+
+# Dev profile deploys to a local directory
+dev-deploy/
+
+# Misc
+*.bak.*
+*.log
+.env.local
+empty-mcp.json

@@ -59,19 +59,9 @@ def _add_to_history(chat_id: str, role: str, content: str):
     if len(history) > MAX_HISTORY * 2:  # user+assistant pairs
         _conversation_history[chat_id] = history[-(MAX_HISTORY * 2):]
 
-# Repo alias → full repo name
+# Repo alias → full repo name. Populate this with your own repos.
+# Format: "alias": "org/repo"
 REPO_ALIASES: dict[str, str] = {
-    "ati": "WasmAgent/agent-trust-infra",
-    "agent-trust-infra": "WasmAgent/agent-trust-infra",
-    "was": "WasmAgent/wasmagent",
-    "wasmagent": "WasmAgent/wasmagent",
-    "gh": "WasmAgent/.github",
-    "js": "WasmAgent/wasmagent-js",
-    "wasmagent-js": "WasmAgent/wasmagent-js",
-    "bs": "WasmAgent/bscode",
-    "bscode": "WasmAgent/bscode",
-    "tp": "WasmAgent/trace-pipeline",
-    "sandbox": "telleroutlook/claude-bot-sandbox",
 }
 
 # Deduplicate message IDs to avoid double-processing (Fix 8: now SQLite-backed)
@@ -994,7 +984,10 @@ def handle_message(event: dict, message_id: str):
     _add_to_history(history_key, "assistant", response_text[:200])
 
     if intent == "create_issue":
-        repo = parsed.get("repo", "WasmAgent/wasmagent")
+        repo = parsed.get("repo", "")
+        if not repo:
+            reply_message(message_id, "❓ Please specify a repo. Example: `create issue in org/repo: title`")
+            return
         title = parsed.get("title", "").strip()
         body = parsed.get("body", raw_text).strip()
 

@@ -9,7 +9,7 @@ User=claudebot
 WorkingDirectory=/srv/claude-bot
 EnvironmentFile=/etc/claude-bot/claude-bot.env
 Environment=PYTHONPATH=/srv/claude-bot
-Environment=BOT_ID=claude-bot-py-bigmem-scheduler
+Environment=BOT_ID=claude-bot-scheduler
 ExecStart=/usr/bin/python3 /srv/claude-bot/scheduler.py
 Restart=always
 RestartSec=10

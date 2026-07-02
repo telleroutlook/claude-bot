@@ -799,11 +799,11 @@ def write_status(conn: sqlite3.Connection):
                     THEN 1 ELSE 0 END) as failed,
                 ROUND(AVG(CASE WHEN state='merged' THEN retry_count ELSE NULL END), 1) as avg_retries
             FROM jobs
-            WHERE repo NOT LIKE '%claude-bot-sandbox%'
             GROUP BY repo
             HAVING merged > 0 OR failed > 0
             ORDER BY merged DESC
         """).fetchall()
+        _sandbox_suffix = os.environ.get("SANDBOX_REPO_SUFFIX", "-sandbox")
         status["repo_breakdown"] = {
             r["repo"].split("/")[-1]: {
                 "merged": r["merged"],
@@ -811,6 +811,7 @@ def write_status(conn: sqlite3.Connection):
                 "avg_retries": r["avg_retries"] or 0,
             }
             for r in repo_stats
+            if _sandbox_suffix not in r["repo"]
         }
         # Review parse failure counter (issue #34)
         review_parse_failures = conn.execute("""
@@ -998,7 +999,7 @@ PREFLIGHT_ENV_FILE = os.environ.get(
     "PREFLIGHT_ENV_FILE", "/etc/claude-bot/claude-bot.env"
 )
 PREFLIGHT_SELF_FIX_REPO = os.environ.get(
-    "SELF_FIX_REPO", "telleroutlook/claude-bot"
+    "SELF_FIX_REPO", ""
 )
 PREFLIGHT_SELF_FIX_LABEL = os.environ.get("SELF_FIX_LABEL", "self-fix")
 # Rate-limit self-fix issue filing so a restart loop on a broken env cannot

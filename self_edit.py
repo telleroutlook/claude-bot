@@ -2,8 +2,8 @@
 """
 Self-edit safety guard (issue #6).
 
-When a job targets the bot's own repository (``telleroutlook/claude-bot``), the
-worker is editing the code that is currently running it. A mid-job service
+When a job targets the bot's own repository (configured via ``SELF_EDIT_REPO``),
+the worker is editing the code that is currently running it. A mid-job service
 restart (systemd auto-restart, watchdog recovery, or a self-update deploy)
 would swap the code under the worker's feet and cause undefined behavior.
 
@@ -44,7 +44,7 @@ log = logging.getLogger("self_edit")
 # Configuration (overridable via environment for testing / non-standard deploys)
 # ---------------------------------------------------------------------------
 
-SELF_EDIT_REPO = os.environ.get("SELF_EDIT_REPO", "telleroutlook/claude-bot")
+SELF_EDIT_REPO = os.environ.get("SELF_EDIT_REPO", "")
 
 SELF_EDIT_STATE_DIR = os.environ.get(
     "SELF_EDIT_STATE_DIR", "/srv/claude-bot/watchdog"

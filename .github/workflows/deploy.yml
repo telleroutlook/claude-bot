@@ -19,10 +19,11 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
             set -e
-            cd /root/github/claude-bot
+            BOT_SRC_DIR="${BOT_SRC_DIR:-/srv/claude-bot-src}"
+            cd "$BOT_SRC_DIR"
             git fetch origin main
             git reset --hard origin/main
-            chmod -R o+rX /root/github/claude-bot/
+            chmod -R o+rX "$BOT_SRC_DIR/"
 
             # Graceful deploy: wait for worker to finish current job
             systemctl kill --signal=SIGHUP claude-worker@1 2>/dev/null || true

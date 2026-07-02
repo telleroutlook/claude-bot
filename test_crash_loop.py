@@ -272,7 +272,7 @@ class TestCrashLoopIntegration(unittest.TestCase):
         conn = self._open_db()
         conn.execute(
             "INSERT INTO jobs (repo, issue_number, title, state, stage) "
-            "VALUES ('WasmAgent/open-agent-audit', 5, 'feat: add tests', 'running', 'started')"
+            "VALUES ('example-org/example-repo', 5, 'feat: add tests', 'running', 'started')"
         )
         conn.commit()
 

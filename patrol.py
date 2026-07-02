@@ -88,7 +88,7 @@ ORG_COHERENCE_MAX_ISSUES = int(os.environ.get("ORG_COHERENCE_MAX_ISSUES", "3"))
 # Opus — sonnet misses subtle cross-repo gaps. This is the effective GLM model
 # string sent to the provider API (matches model_registry.MODEL_CONFIGS["hard"]).
 ORG_COHERENCE_MODEL = ORG_COHERENCE_EFFECTIVE_MODEL
-ORG_COHERENCE_ORG = os.environ.get("ORG_COHERENCE_ORG", "WasmAgent")
+ORG_COHERENCE_ORG = os.environ.get("ORG_COHERENCE_ORG", "")
 
 # ---------------------------------------------------------------------------
 # Cross-repo feature dependency patrol (issue #104)
@@ -111,7 +111,7 @@ CROSS_REPO_DEPS_ISSUE_LIMIT = int(os.environ.get("CROSS_REPO_DEPS_ISSUE_LIMIT", 
 # The bot's own self-improvement loop: cluster recurring errors from its logs and
 # file `claude` + `self-fix` issues for them. Runs every patrol cycle (the systemd
 # timer fires every 2h) and ONLY against the bot's own repo — never other repos.
-SELF_INTROSPECTION_REPO = os.environ.get("SELF_INTROSPECTION_REPO", "telleroutlook/claude-bot")
+SELF_INTROSPECTION_REPO = os.environ.get("SELF_INTROSPECTION_REPO", "")
 SELF_INTROSPECTION_WINDOW_HOURS = int(os.environ.get("SELF_INTROSPECTION_WINDOW_HOURS", "24"))
 # A cluster needs at least this many occurrences before an issue is filed.
 SELF_INTROSPECTION_MIN_CLUSTER = int(os.environ.get("SELF_INTROSPECTION_MIN_CLUSTER", "2"))
@@ -719,7 +719,7 @@ def patrol_iteration(repo_cfg: dict, repo_path: str) -> list[dict]:
 
 # ---------------------------------------------------------------------------
 # Patrol 4: Self-introspection — the bot files its own improvement issues
-# (issue #13). Runs every patrol cycle, ONLY on telleroutlook/claude-bot.
+# (issue #13). Runs every patrol cycle, ONLY on the bot's own repo (SELF_INTROSPECTION_REPO).
 # ---------------------------------------------------------------------------
 
 SELF_INTROSPECTION_SCHEMA = """
@@ -1306,7 +1306,7 @@ def run_self_introspection(
 ) -> list[dict]:
     """One self-introspection cycle: collect → cluster → classify → file/comment.
 
-    Only ever files against ``SELF_INTROSPECTION_REPO`` (telleroutlook/claude-bot)
+    Only ever files against ``SELF_INTROSPECTION_REPO``
     so other repos are never touched. Returns the per-cluster decision records.
     ``records`` is injectable so unit tests can drive the filing/dedup logic
     deterministically without journals or network; tests stub ``patrol.gh``.
@@ -2106,11 +2106,12 @@ def run_patrol(repo_cfg: dict, conn: sqlite3.Connection, patrol_auto_execute: bo
     repo_id = repo_cfg["id"]
     log.info("=== Patrol start: %s ===", repo)
 
-    # Find local clone
-    repo_path = f"/root/github/{repo_id}"
+    # Find local clone — prefer BOT_SRC_DIR env var, fall back to common paths
+    _src_base = os.environ.get("BOT_SRC_DIR", "/srv/claude-bot-src")
+    repo_path = f"{_src_base}/{repo_id}"
     if not Path(repo_path).exists():
         # Try alternative paths
-        for candidate in [f"/root/github/{repo.split('/')[-1]}", f"/root/github/{repo_id}"]:
+        for candidate in [f"{_src_base}/{repo.split('/')[-1]}", f"{_src_base}/{repo_id}"]:
             if Path(candidate).exists():
                 repo_path = candidate
                 break
@@ -2279,7 +2280,7 @@ def main():
 
     # Self-introspection patrol (issue #13): the bot files its own improvement
     # issues from recurring error clusters. Runs every cycle (timer fires every
-    # 2h), only against telleroutlook/claude-bot — never other repos. Wrapped
+    # 2h), only against SELF_INTROSPECTION_REPO — never other repos. Wrapped
     # so a failure here never blocks the normal repo patrol below.
     try:
         run_self_introspection(conn)
