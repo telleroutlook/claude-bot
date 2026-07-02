@@ -10,10 +10,18 @@ import re
 import shlex
 import sqlite3
 import subprocess
+import time
 import tempfile
 from pathlib import Path
 
 log = logging.getLogger("claude_ops")
+
+# Per-worktree empty-diff streak for run_claude — see claude-bot-go#23.
+# Reset when the agent produces a change; a rising counter means the agent
+# is being invoked but not touching the worktree (rate limits, sandbox issues,
+# short prompts). We only *observe*; downstream (empty_diff judgement) still
+# owns the block/retry decision.
+RUN_CLAUDE_EMPTY_DIFF_COUNT: dict = {}
 
 # Stores token usage from the most recent _call_reviewer_api call.
 # Read by worker.py after run_ai_review returns.
@@ -140,6 +148,7 @@ def run_claude(
         log.info("Running claude: agent=%s model=%s effort=%s turns=%d ultracode=%s",
                  agent, model_alias, effort, max_turns, enable_ultracode)
 
+    started = time.monotonic()
     try:
         result = subprocess.run(
             cmd,
@@ -149,9 +158,54 @@ def run_claude(
             text=True,
             timeout=timeout_secs,
         )
+        runtime_secs = time.monotonic() - started
         output = result.stdout + result.stderr
 
         agent_name = "Codex" if provider == "codex" else "Claude"
+
+        # Diagnostic summary — surfaces runtime and output size so short/no-op
+        # runs (rate-limited, sandbox failures) are visible in the log stream.
+        log.info(
+            "%s_run done cwd=%s model=%s returncode=%d stdout_bytes=%d stderr_bytes=%d runtime_secs=%.1f",
+            agent_name.lower(), worktree_path,
+            (codex_model if provider == "codex" else model_alias),
+            result.returncode, len(result.stdout), len(result.stderr), runtime_secs,
+        )
+        if result.returncode == 0 and len(result.stdout.strip()) < 50:
+            tail = (result.stdout + result.stderr)[-200:].replace("\n", " | ")
+            log.warning("%s_run suspiciously short output tail=%r", agent_name.lower(), tail)
+
+        # Probe worktree — did the agent actually produce a change?
+        try:
+            st = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=worktree_path, capture_output=True, text=True, timeout=10,
+            )
+            df = subprocess.run(
+                ["git", "diff", "--numstat", "HEAD"],
+                cwd=worktree_path, capture_output=True, text=True, timeout=10,
+            )
+            status_empty = not (st.stdout or "").strip()
+            diff_empty = not (df.stdout or "").strip()
+            if status_empty and diff_empty:
+                cnt = RUN_CLAUDE_EMPTY_DIFF_COUNT.get(worktree_path, 0) + 1
+                RUN_CLAUDE_EMPTY_DIFF_COUNT[worktree_path] = cnt
+                tail = (result.stdout + result.stderr)[-200:].replace("\n", " | ")
+                log.warning(
+                    "EMPTY_DIFF_DETECTED_AFTER_AGENT agent=%s cwd=%s returncode=%d prompt_len=%d count=%d tail=%r",
+                    agent_name.lower(), worktree_path, result.returncode,
+                    len(prompt), cnt, tail,
+                )
+                if cnt >= 2:
+                    log.warning(
+                        "agent=%s empty-diff streak=%d at %s — downstream should rebuild prompt context (see claude-bot-go#23)",
+                        agent_name.lower(), cnt, worktree_path,
+                    )
+            else:
+                if worktree_path in RUN_CLAUDE_EMPTY_DIFF_COUNT:
+                    RUN_CLAUDE_EMPTY_DIFF_COUNT.pop(worktree_path, None)
+        except Exception as e:
+            log.warning("agent diff probe failed: %s", e)
 
         # Log full agent output to job log (DEBUG level — visible in file but not console)
         log.debug("── %s output (returncode=%d, len=%d) ──\n%s",
