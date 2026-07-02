@@ -59,6 +59,10 @@ from provider import (
 from model_registry import (
     ESCALATION_MODEL_ALIAS, ESCALATION_EFFECTIVE_MODEL,
     HIGH_PEAK_FALLBACK_MODEL,
+    META_JUDGE_MODEL,
+    NoStrongerModelError,
+    judge_alias_stronger_than,
+    requires_meta_judge,
 )
 # Watchdog self-fix feedback loop (issue #7): record error events so the
 # watchdog can detect crash loops / worktree failures / systemic errors.

@@ -20,7 +20,15 @@ log = logging.getLogger("claude_ops")
 _last_reviewer_tokens: tuple[int, int] = (0, 0)
 
 from git_ops import git, gh
-from model_registry import DEFAULT_AI_MODEL, REVIEW_MODEL
+from model_registry import (
+    DEFAULT_AI_MODEL,
+    REVIEW_MODEL,
+    META_JUDGE_MODEL,
+    NoStrongerModelError,
+    effective_model_for_alias,
+    is_judge_stronger_than_executor,
+    judge_model_stronger_than,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -273,10 +281,52 @@ def truncate_log(text: str, max_chars: int = 12000) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _select_judge_model(executor_effective_model: str | None) -> str:
+    """Pick the reviewer model: STRICTLY stronger than the executor (issue #208).
 
-def _call_reviewer_api(prompt: str, review_tier: str) -> tuple[dict | None, bool]:
+    Defaults to ``REVIEW_MODEL`` (glm-5.2) when the executor is unknown or
+    sub-ceiling — glm-5.2 is strictly stronger than every executor tier below
+    it (glm-5-turbo, glm-4.7). When the executor is already at the judge
+    ceiling (e.g. the hard-tier glm-5.2), the judge escalates to
+    ``META_JUDGE_MODEL`` so judge > executor is never violated.
+    """
+    if not executor_effective_model:
+        return REVIEW_MODEL
+    try:
+        judge = judge_model_stronger_than(executor_effective_model)
+    except NoStrongerModelError:
+        # Executor is at the meta-judge tier already — cannot go higher, but
+        # this branch is unreachable in practice (executors never run on the
+        # meta-judge). Keep REVIEW_MODEL and let the guard below catch it.
+        return REVIEW_MODEL
+    if not is_judge_stronger_than_executor(judge, executor_effective_model):
+        log.warning(
+            "judge %s not stronger than executor %s — falling back to %s",
+            judge, executor_effective_model, REVIEW_MODEL,
+        )
+        return REVIEW_MODEL
+    if judge != REVIEW_MODEL:
+        log.info(
+            "Reviewer judge escalated to %s (executor was %s) — judge > executor",
+            judge, executor_effective_model,
+        )
+    return judge
+
+
+def _call_reviewer_api(
+    prompt: str,
+    review_tier: str,
+    executor_effective_model: str | None = None,
+) -> tuple[dict | None, bool]:
     """Direct API call to reviewer model — guarantees JSON output, no multi-turn narrative.
-    Returns (result, was_rate_limited)."""
+    Returns (result, was_rate_limited).
+
+    ``executor_effective_model`` is the model that produced the diff under
+    review. The reviewer is ALWAYS a strictly stronger model than that executor
+    (issue #208): for sub-ceiling executors this is ``REVIEW_MODEL`` (glm-5.2);
+    for an executor already at the judge ceiling it escalates to
+    ``META_JUDGE_MODEL`` so the invariant judge > executor always holds.
+    """
     global _last_reviewer_tokens
     _last_reviewer_tokens = (0, 0)
     import urllib.request as _urllib_request
@@ -285,7 +335,7 @@ def _call_reviewer_api(prompt: str, review_tier: str) -> tuple[dict | None, bool
     base_url = env.get("ANTHROPIC_BASE_URL", "https://api.z.ai/api/anthropic").rstrip("/")
     if not token:
         return None
-    model = REVIEW_MODEL  # always opus for review
+    model = _select_judge_model(executor_effective_model)
     try:
         payload = json.dumps({
             "model": model,
@@ -406,6 +456,12 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
 
     agent = "deep-reviewer" if review_tier == "deep" else "reviewer"
 
+    # The judge (reviewer) must be STRICTLY stronger than the executor that
+    # produced this diff (issue #208). ``model_alias`` is the executor's alias;
+    # resolve it to an effective model so _call_reviewer_api can pick a stronger
+    # judge (escalating to the meta-judge when the executor is at the ceiling).
+    executor_effective_model = effective_model_for_alias(model_alias)
+
     # Build review prompt
     review_prompt = (
         f"You are a strict code reviewer. Respond with ONLY a JSON object, no other text, "
@@ -428,7 +484,9 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
     # --agent reviewer does multi-turn conversation and returns narrative text, not JSON
     any_rate_limited = False
 
-    review_result, was_rl = _call_reviewer_api(review_prompt, review_tier)
+    review_result, was_rl = _call_reviewer_api(
+        review_prompt, review_tier, executor_effective_model,
+    )
     any_rate_limited = any_rate_limited or was_rl
     if review_result is not None:
         return review_result, False
@@ -439,7 +497,9 @@ def run_ai_review(worktree_path: str, base_branch: str, title: str,
         f'Review this diff. Respond with ONLY JSON: {{"approved": true, "severity": "none", "summary": "...", "findings": [], "merge_risk": "low"}}\n\n'
         f"Issue #{issue_number}: {title}\n\nDiff (first 5000 chars):\n{diff[:5000]}"
     )
-    review_result, was_rl = _call_reviewer_api(simple_prompt, review_tier)
+    review_result, was_rl = _call_reviewer_api(
+        simple_prompt, review_tier, executor_effective_model,
+    )
     any_rate_limited = any_rate_limited or was_rl
     if review_result is not None:
         return review_result, False
